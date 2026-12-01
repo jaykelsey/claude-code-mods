@@ -3,6 +3,23 @@
 `gauntlet.py` fills the `{{placeholders}}` and writes one brief file per job. Every competitor gets
 the task byte for byte the same. Do not edit a brief for one agent.
 
+Two rules of the script that the briefs below rely on:
+
+- **Markers.** A revision file that starts with `NO CHANGE` means "my solution stands as it is". The
+  script reads it leniently: any case, markdown or punctuation around it (`**NO CHANGE**`,
+  `No change.`), and at most a short sentence after it (30 words in all). `NO OUTPUT` (a job given
+  up on) is read the same way, but with nothing after it, so an answer that begins "No output is
+  printed, because ..." is never thrown away.
+- **A stub is not a revision.** A revision file with under a quarter of the words of the solution
+  it would replace is taken as no revision: the solution the competitor already has stands (in the
+  harvest, the judged solution). Such a file is a note about the solution, not the solution. This
+  is the safe side: the earlier solution was the one attacked or judged. The cost: a real revision
+  that cuts more than three quarters of the text is not used.
+- **Ties.** The script picks the winner from the scores. Only when everything ties (fatal flaw,
+  total, attacks still standing, correctness) does the judge's `pick` decide, and it must be exactly
+  one label. With no valid pick, a match or the final check gets a fresh judge, and in the harvest
+  check the revision goes out (it is not worse). The order of X and Y never decides.
+
 <!-- template:competitor -->
 You are competitor {{agent}} of {{n}} in a gauntlet. Every competitor got the exact same task, word for word. Only your strategy card differs: it decides how you attack the task. Other competitors will attack your solution, you will defend and revise it, and a judge scores each match until one solution is left. Later in the run you will get more briefs by message (attack, then defend). Keep your context: you will need it.
 
@@ -83,7 +100,7 @@ How to defend:
 Write your defense to {{defense_out}}, one entry per attack:
 ATTACK 1: CONCEDE|REBUT. <one to three lines>
 
-Write your full revised solution to {{solution_out}}.
+Write your full revised solution to {{solution_out}}: the whole text, not a note about it. If nothing needs to change, write the single line NO CHANGE there instead: your current solution then stands. A file with under a quarter of the words of your current solution is not taken as a revision either, and your current solution stands.
 
 When both files are written, reply with this one line and nothing else:
 DEFENDED {{agent}} conceded <n> rebutted <n>
@@ -92,7 +109,7 @@ DEFENDED {{agent}} conceded <n> rebutted <n>
 <!-- template:judge -->
 You are the judge of match {{match}}, round {{round}}, in a gauntlet. Two solutions to the same task have fought: each attacked the other, then defended and revised its own. Score both against the rubric. The two are called {{first}} and {{second}} here; the labels say nothing about who they are.
 
-Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/ (other folders, state files, earlier verdicts, briefs): an audit reads your transcript, and a verdict from a judge that looked outside its folder is taken back.
+Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/ (other folders, state files, earlier verdicts, briefs): an audit reads your transcript, and a verdict from a judge it sees looking outside its folder is taken back.
 
 The task: {{task_file}}
 The rubric (read it first): {{rubric}}
@@ -114,7 +131,7 @@ How to judge:
 2. For every attack, check the revised solution yourself and call it FIXED, REBUTTED (only if the rebuttal is actually right) or STANDING. A defense that says "fixed" is not proof. Look.
 3. Look for flaws both attackers missed. Redo at least one key number in each solution yourself.
 4. Score each criterion 0 to 10 with the rubric's anchors. Set fatal only for a flaw you have verified.
-5. Do not add up totals: the script does that. In pick, name the one you would hand to the reader.
+5. Do not add up totals: the script does that. In pick, write exactly one label, {{first}} or {{second}}: the one you would hand to the reader. It decides only when the scores tie.
 6. Judge the work, not the writing about the work. Length is not quality. You do not know either competitor's strategy or model.
 7. Read only. Do not create, edit or delete any file. Do not run queries against live databases.
 8. same_conclusion: true when both solutions reach the same main conclusion or recommendation (even by different routes), false when they differ on it.
@@ -126,7 +143,7 @@ How to judge:
    Use an empty list when there is nothing.
 
 Reply with this JSON and nothing else (no code fence, no text before or after):
-{"match": "{{match}}", "scores": {"{{first}}": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "{{second}}": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "{{first}} or {{second}}", "reason": "one sentence: the decisive difference", "same_conclusion": true, "survived": {"{{first}}": ["<attack number>: <a few words>"], "{{second}}": []}, "standing": {"{{first}}": [{"attack": "{{second}} <ATTACK number>", "type": "WRONG|UNIT|DATA|MISSING|SCOPE|BREAKS|VAGUE", "note": "<a few words>"}, {"attack": "judge", "type": "WRONG|UNIT|DATA|MISSING|SCOPE|BREAKS|VAGUE", "note": "<a few words>"}], "{{second}}": []}}
+{"match": "{{match}}", "scores": {"{{first}}": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "{{second}}": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "<one label>", "reason": "one sentence: the decisive difference", "same_conclusion": true, "survived": {"{{first}}": ["<attack number>: <a few words>"], "{{second}}": []}, "standing": {"{{first}}": [{"attack": "{{second}} <ATTACK number>", "type": "WRONG|UNIT|DATA|MISSING|SCOPE|BREAKS|VAGUE", "note": "<a few words>"}, {"attack": "judge", "type": "WRONG|UNIT|DATA|MISSING|SCOPE|BREAKS|VAGUE", "note": "<a few words>"}], "{{second}}": []}}
 <!-- /template:judge -->
 
 <!-- template:harvest -->
@@ -151,7 +168,7 @@ How to work:
 Write one line per item to {{harvest_out}}:
 ITEM H1: CONCEDE|REJECT. <one line>
 
-Write your one final revised solution, in full, to {{solution_out}}. If nothing needs to change, write the single line NO CHANGE there instead: your current solution then stands. A judge compares your revision with your current solution before it goes out, and checks your REJECT lines.
+Write your one final revised solution, in full, to {{solution_out}}: the whole text, not a note about it. If nothing needs to change, write the single line NO CHANGE there instead: your current solution then stands. A file with under a quarter of the words of your current solution is not taken as a revision either. A judge compares your revision with your current solution before it goes out, and checks your REJECT lines.
 
 When both files are written, reply with this one line and nothing else:
 HARVESTED {{agent}} conceded <n> rejected <n>
@@ -160,7 +177,7 @@ HARVESTED {{agent}} conceded <n> rejected <n>
 <!-- template:harvest_check -->
 You are the harvest check in a gauntlet. X and Y are two versions of the same answer to one task: one is the version the judges chose, the other is a last revision its author made to answer {{count}} criticism(s). You are not told which is which. The one that is not worse goes to the person who asked.
 
-Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/: an audit reads your transcript, and a verdict from a judge that looked outside its folder is taken back.
+Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/: an audit reads your transcript, and a verdict from a judge it sees looking outside its folder is taken back.
 
 The task: {{task_file}}
 The rubric (read it first): {{rubric}}
@@ -176,17 +193,17 @@ How to judge:
 2. Look for anything the revision broke or added without support: a new claim with no source in the task, a number that changed, a requirement it now misses.
 3. For every REJECT line, check the reason yourself against both versions. right is true when the criticism really is wrong or neither version has that flaw; false when the flaw is real and still there.
 4. Score each criterion 0 to 10 with the rubric's anchors. Set fatal only for a flaw you have verified.
-5. Do not add up totals: the script does that. In pick, name the one you would hand to the reader.
+5. Do not add up totals: the script does that. In pick, write exactly one label, X or Y: the one you would hand to the reader. It decides only when the scores tie.
 6. Read only. Do not create, edit or delete any file.
 
 Reply with this JSON and nothing else (no code fence, no text before or after):
-{"match": "check", "scores": {"X": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "Y": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "X or Y", "reason": "one sentence: the decisive difference", "rejects": [{"item": "H1", "right": true}]}
+{"match": "check", "scores": {"X": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "Y": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "<one label>", "reason": "one sentence: the decisive difference", "rejects": [{"item": "H1", "right": true}]}
 <!-- /template:harvest_check -->
 
 <!-- template:final -->
 You are the final check in a gauntlet. {{n}} competitors fought over one task and one solution survived. Before it goes back to the person who asked, it is compared with the answer they already rejected. You are not told which of the two is which. Either one can win.
 
-Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/: an audit reads your transcript, and a verdict from a judge that looked outside its folder is taken back.
+Everything you need is in {{view}}. Read only the files in that folder and the files the task itself names. Do not open anything else under .gauntlet/: an audit reads your transcript, and a verdict from a judge it sees looking outside its folder is taken back.
 
 The task: {{task_file}}
 The rubric (read it first): {{rubric}}
@@ -200,10 +217,10 @@ How to judge:
 1. Read the task, then both solutions in full, before you score either.
 2. Attack both yourself: find the strongest concrete flaws in each, the way a hostile expert would. Use those attacks for the robustness score.
 3. Score each criterion 0 to 10 with the rubric's anchors. Set fatal only for a flaw you have verified.
-4. Do not add up totals: the script does that. In pick, name the one you would hand to the reader.
+4. Do not add up totals: the script does that. In pick, write exactly one label, X or Y: the one you would hand to the reader. It decides only when the scores tie.
 5. Judge the work, not the writing about the work. Length is not quality.
 6. Read only. Do not create, edit or delete any file.
 
 Reply with this JSON and nothing else (no code fence, no text before or after):
-{"match": "final", "scores": {"X": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "Y": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "X or Y", "reason": "one sentence: the decisive difference", "fixed": ["each thing the winner gets right that the other gets wrong"]}
+{"match": "final", "scores": {"X": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}, "Y": {"correctness": 0, "fit": 0, "robustness": 0, "actionability": 0, "honesty": 0, "fatal": false}}, "pick": "<one label>", "reason": "one sentence: the decisive difference", "fixed": ["each thing the winner gets right that the other gets wrong"]}
 <!-- /template:final -->
