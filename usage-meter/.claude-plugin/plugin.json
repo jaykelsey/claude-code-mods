@@ -1,13 +1,13 @@
 {
   "name": "usage-meter",
-  "version": "0.2.0",
-  "description": "Token, cost, context and rate-limit meter: a status entry, a band above the prompt, a pane (Overview, Models, Agents, Diagnostics) and threshold toasts. Reads usage numbers only. Sends nothing out and stores nothing on disk.",
+  "version": "0.3.0",
+  "description": "Token, cost, context and rate-limit meter: a status entry, a band above the prompt, a cost line under each answer, a pane (Overview, Models, Agents, Diagnostics) and threshold toasts. Dollars are estimates from a built-in price table; a total that holds a turn with no price is shown as at least ($1.20+). Reads usage numbers only. Sends nothing out and stores nothing on disk.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "costAlertUsd": {
       "type": "number",
       "title": "Session cost alert (USD)",
-      "description": "A toast shows each time the session's estimated cost passes another multiple of this amount. 0 turns the cost alert off.",
+      "description": "A toast shows each time the session's estimated cost passes another multiple of this amount, counted from where the session stood when the meter began. 0 or less turns the cost alert off.",
       "default": 10
     }
   },

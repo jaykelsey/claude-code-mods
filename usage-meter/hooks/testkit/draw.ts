@@ -24,7 +24,7 @@ const num = (value: unknown, fallback = 0): number => (typeof value === 'number'
  * What stands for the engine's own drawing. What `next(e)` answered sits in a hook's
  * tree as `{ type: 'engine', ref }`: the engine holds the drawing and the tree only
  * names it, so this renderer cannot read it and draws this one line in its place. A
- * test reads what is beneath with the mounted drawing's `find`.
+ * test asks the mounted drawing's `keepsBeneath` whether it was kept.
  */
 export const BENEATH = '(engine)'
 

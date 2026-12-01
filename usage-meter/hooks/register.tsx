@@ -286,7 +286,8 @@ export const register: Register = (on, options) => {
     const band = bandModel(data, e.props.bodyColumns)
     if (band === undefined) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
-    // Another mod may draw this band too: keep what is beneath and put ours under it.
+    // The band is one row per plugin, so another mod's band is not in this chain: what
+    // `next(e)` answers is the engine's own part of this row. Keep it, and put ours under it.
     const below = await next(e)
 
     return (

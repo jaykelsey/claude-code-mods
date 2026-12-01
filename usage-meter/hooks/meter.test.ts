@@ -854,18 +854,19 @@ for (const surface of SURFACES) {
       await ui.unmount()
     })
 
-    test('the band draws under the engine band, and Details opens the pane', async ($, on) => {
+    test('the band draws in its own row under what is beneath it, the engine band stands, and Details opens the pane', async ($, on) => {
       const world = engine(on)
       await start($)
       const ui = await $.ui.mount({ plugin: 'usage-meter', surface, component: 'AbovePrompt', props: BAND })
-      // What `next(e)` answered is in the mod's tree as the engine's own drawing, a node
-      // the tree names and does not hold. The text renderer draws its stand-in line, the
-      // kit says it was kept, and `find` reads through it what is drawn there.
+      // The band is one row per plugin. In the mod's row, what `next(e)` answered is the
+      // engine's own drawing, a node the tree names and does not hold: the text renderer
+      // draws its stand-in line, and the kit says it was kept. The stand-in engine band
+      // is a row of its own, which the engine stacks and the mod's row leaves standing.
       const lines = drawText(await ui.drawn(), 110)
-      console.log(JSON.stringify(lines))
-      expect(lines).toHaveLength(2)
+      expect(lines).toHaveLength(3)
       expect(lines[0]).toBe(BENEATH)
       expect(await ui.keepsBeneath()).toBe(true)
+      expect(lines[2]).toBe('ENGINE BAND')
       expect(await ui.find({ type: 'Text', text: 'ENGINE BAND' })).toBeDefined()
       expect(lines[1]).toBe(bandText(dataNow(world), 110))
       expect(lines[1]).toMatch(/^◆ Usage {3}ctx █+.* 41% {3}5h █+.* 62% {3}7d █+.* 18% {3}\$0\.00 est\. {3}\[ Details \]$/)
