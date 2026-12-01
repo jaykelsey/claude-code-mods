@@ -25,7 +25,7 @@
 
 import { type EngineInterface, type Register, type Timer, update } from 'claude-code'
 
-import type { AtlasState, AtlasUi } from '../types'
+import type { AtlasState, AtlasTask, AtlasUi } from '../types'
 import {
   ACCEPTED_MARK,
   addQuestion,

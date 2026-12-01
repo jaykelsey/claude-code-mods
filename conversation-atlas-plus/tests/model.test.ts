@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
+  addChapter,
   addNote,
   addQuestion,
   addTask,
@@ -17,23 +18,29 @@ import {
   doneTasks,
   effectiveGoal,
   emptyState,
+  endActivity,
   endRequest,
   hydrate,
+  isDismissed,
+  keepTaskOpen,
   leadSentence,
   linkAgent,
+  looksFinished,
   openQuestions,
   openTasks,
   parseReports,
   replay,
   setGoal,
   setTask,
+  startActivity,
   startRequest,
   summaryOf,
   takeNotes,
   upgrade,
   visibleSuggestions,
+  yourOpenTask,
 } from '../hooks/model'
-import { endingQuestion, firstLine, notices, similar, stripPromptMarkers } from '../hooks/signals'
+import { endingQuestion, firstLine, keyOf, norm, notices, same, sessionRefOf, similar, stripPromptMarkers } from '../hooks/signals'
 import { buildDigest, buildSyncPrompt, mergeSessions, parseDesktopSessions, parseSummary } from '../hooks/summary'
 import type { AtlasState } from '../types'
 
@@ -321,9 +328,10 @@ describe('summaries and sessions', () => {
       { sessionId: 'local_a', title: 'Status dashboard', status: 'idle', lastActivityAt: '2027-01-15T10:00:00Z', cwd: ROOT },
       { sessionId: 'local_b', title: 'Elsewhere', cwd: '/other' },
       { sessionId: 'local_c', title: 'Tracked one', cliSessionId: 'rec-1' },
+      { sessionId: 'local_d', title: 'Folder unknown' },
       { title: 'no id' },
     ]) }], isError: false })
-    expect(desktop.map(d => d.id)).toEqual(['local_a', 'local_b', 'local_c'])
+    expect(desktop.map(d => d.id)).toEqual(['local_a', 'local_b', 'local_c', 'local_d'])
     expect(parseDesktopSessions({ content: [{ type: 'text', text: 'not json' }], isError: false })).toEqual([])
     expect(parseDesktopSessions({ content: [], structuredContent: { sessions: [{ id: 'x', name: 'Y' }] }, isError: false }).map(d => d.title)).toEqual(['Y'])
     const current = { id: 'cur', root: ROOT, title: 'This one', goal: 'G', open: 2, questions: 1, turns: 3, lastActive: NOW }
@@ -331,12 +339,146 @@ describe('summaries and sessions', () => {
       { id: 'rec-1', root: ROOT, title: 'Old title', goal: 'Forecast', open: 1, questions: 0, turns: 5, lastActive: NOW - 60_000 },
       { id: 'rec-2', root: '/other', title: 'Other folder', goal: null, open: 0, questions: 0, turns: 1, lastActive: NOW },
     ]
+    // A desktop row shows when it names this folder, or is a session Atlas has a record of here. One
+    // that names no folder ("Folder unknown") is not known to be in this folder, and is left out.
     const rows = mergeSessions(current, records, desktop, ROOT)
     expect(rows.map(r => [r.title, r.current, r.tracked])).toEqual([
       ['This one', true, true],
       ['Status dashboard', false, false],
       ['Tracked one', false, true],
     ])
+  })
+})
+
+describe('text in any script', () => {
+  test('the normal form keeps letters and digits of every script, and an empty one matches nothing', () => {
+    expect(norm('Write the Report!')).toBe('write the report')
+    expect(norm('ホールドアウトのレポートを書く。')).toBe('ホールドアウトのレポートを書く')
+    expect(norm('Написать  ОТЧЁТ №2')).toBe('написать отчёт no2')
+    expect(norm('कार्य पूरा करें')).toBe('कार्य पूरा करें')
+    expect(norm('???')).toBe('')
+    expect(same('レポートを書く', 'レポートを書く。')).toBe(true)
+    expect(same('レポートを書く', 'ダッシュボードを直す')).toBe(false)
+    expect(same('???', '!!!')).toBe(false)
+    expect(same('???', '???')).toBe(true)
+    expect(same('', '')).toBe(false)
+    expect(keyOf('🚀 🚀')).toBe('🚀 🚀')
+    expect(similar('レポートを書く', 'ダッシュボードを直す')).toBe(false)
+    expect(similar('Написать отчёт по удержанию', 'написать отчёт удержанию')).toBe(true)
+    expect(similar('???', '!!!')).toBe(false)
+  })
+
+  test('tasks, chapters and dismissals in Japanese are told apart', () => {
+    let s = addTask(blank(), 'レポートを書く', 'you', null, 'pending', NOW)
+    s = addTask(s, 'ダッシュボードを直す', 'you', null, 'pending', NOW)
+    s = addTask(s, 'レポートを書く！', 'you', null, 'pending', NOW)
+    expect(s.tasks.map(t => t.text)).toEqual(['レポートを書く', 'ダッシュボードを直す'])
+    expect(yourOpenTask(s, 'ダッシュボードを直す')?.id).toBe('k2')
+    expect(yourOpenTask(s, '検証データを確認する')).toBeUndefined()
+    s = addChapter(addChapter(addChapter(s, '計画', '', NOW), '実装', '', NOW), '実装', '', NOW)
+    expect(s.chapters.map(c => c.title)).toEqual(['計画', '実装'])
+    s = applySuggested(s, { title: null, goal: null, now: null, outstanding: ['検証データを確認する', '結果を表にまとめる'], threads: ['週次と月次のどちらにするか'] }, 'haiku', NOW)
+    s = dismiss(s, '検証データを確認する')
+    expect(isDismissed(s, '検証データを確認する')).toBe(true)
+    expect(isDismissed(s, '結果を表にまとめる')).toBe(false)
+    expect(visibleSuggestions(s).outstanding).toEqual(['結果を表にまとめる'])
+  })
+})
+
+describe('what goes on to Claude says whose words it is', () => {
+  test('an accepted suggestion and a pinned summary goal are marked; what you typed is not', () => {
+    let s = addTask(blank(), 'Write the report', 'you', null, 'pending', NOW)
+    s = addTask(s, 'Validate the holdout', 'you', null, 'pending', NOW, true)
+    expect(s.tasks.map(t => t.accepted ?? false)).toEqual([false, true])
+    // Only a task of yours carries the mark.
+    expect(addTask(s, 'Explore', 'agent', 'a1', 'running', NOW, true).tasks[2]?.accepted).toBeUndefined()
+    expect(alignmentLine(s)).toBe('Conversation Atlas, set or accepted by the user for this session: open tasks [k1] "Write the report"; [k2] "Validate the holdout" (a suggestion the user accepted). When you finish one of these tasks, end your reply with the line "Atlas: done <id>".')
+    s = setGoal(s, 'Ship a usage report', NOW, true)
+    expect(alignmentLine(s)).toContain('goal "Ship a usage report" (a suggestion the user accepted). open tasks')
+    expect(buildDigest(s)).toContain('Goal the developer accepted from a suggestion: Ship a usage report')
+    expect(buildDigest(s)).not.toContain('Goal set by the developer')
+    s = setGoal(s, 'Ship v1', NOW)
+    expect(s.goal).toEqual({ text: 'Ship v1', at: NOW })
+    expect(buildDigest(s)).toContain('Goal set by the developer: Ship v1')
+    // The prompt Atlas sends for an accepted suggestion still links to its task.
+    s = dispatchTask(s, 'k2', 'ask', NOW)
+    s = startRequest(s, 'Atlas task k2 (a suggestion the user accepted): Validate the holdout\nPlease do this task now.', NOW + 1)
+    expect(s.requests[0]).toMatchObject({ text: 'Atlas task: Validate the holdout', taskId: 'k2' })
+    expect(s.tasks[1]?.dispatch?.requestId).toBe(s.requests[0]!.id)
+    // The mark survives a save and a restart.
+    const back = hydrate(JSON.parse(JSON.stringify(setGoal(s, 'Ship a usage report', NOW, true))), 'model-session', ROOT, NOW)
+    expect(back.goal?.accepted).toBe(true)
+    expect(back.tasks[1]?.accepted).toBe(true)
+  })
+})
+
+describe('what Atlas cannot read', () => {
+  test('a session id is found in a result that holds itself or a value JSON cannot write', () => {
+    const loop: Record<string, unknown> = { content: [{ type: 'text', text: 'Started local_abcdef12-3456' }] }
+    loop.self = loop
+    expect(sessionRefOf(loop)).toBe('local_abcdef12-3456')
+    expect(sessionRefOf({ count: 10n, where: { id: 'local_1234abcd-0000' } })).toBe('local_1234abcd-0000')
+    expect(sessionRefOf({ count: 10n })).toBeNull()
+    expect(sessionRefOf(undefined)).toBeNull()
+    expect(sessionRefOf('started local_1234abcd-0000 ok')).toBe('local_1234abcd-0000')
+    const s = applyToolResult(blank(), call('mcp__ccd_session__start_session', { title: 'Fix CI' }, { count: 10n }), NOW)
+    expect(s.tasks[0]).toMatchObject({ kind: 'session', text: 'Fix CI', status: 'running' })
+  })
+
+  test('a saved map with rows of the wrong shape is read without them', () => {
+    let s = startRequest(blank(), 'Run the long job please', NOW)
+    s = addTask(s, 'Mine', 'you', null, 'pending', NOW)
+    s = addQuestion(s, 'Weekly or monthly?', 'you', NOW)
+    const saved = JSON.parse(JSON.stringify(s))
+    const broken = {
+      ...saved,
+      requests: [null, ...saved.requests, 'x', { id: 'r9' }],
+      tasks: [null, 7, ...saved.tasks, { id: 'k9', text: 4 }, { id: 'k8', text: 'No status', kind: 'you', at: NOW, updatedAt: NOW }],
+      questions: [null, ...saved.questions, { id: 'q9', text: 'No status' }],
+      chapters: [null, { id: 'c1' }],
+      activity: [null, { id: 'a1' }, { id: 'a2', kind: 'read', label: 'Read x.py', state: 'running', at: NOW, endedAt: null, agent: null }],
+      files: [null, { path: 4 }, { path: '/x.py', reads: 1, writes: 0, lastOp: 'read', at: NOW }],
+      dismissed: [null, 'old one', 3],
+      pendingNotes: [null, 'note'],
+      goal: { text: 7 },
+      suggested: { by: 'haiku', at: NOW, outstanding: 'not a list', threads: [null, 'A thread'], done: ['k2', 5] },
+    }
+    const back = hydrate(broken, 'model-session', ROOT, NOW + 10)
+    expect(back.requests.map(r => r.text)).toEqual(['Run the long job please'])
+    expect(back.tasks.map(t => t.text)).toEqual(['Mine'])
+    expect(back.questions.map(q => q.text)).toEqual(['Weekly or monthly?'])
+    expect(back.chapters).toEqual([])
+    expect(back.activity.map(a => [a.id, a.state])).toEqual([['a2', 'failed']])
+    expect(back.files.map(f => f.path)).toEqual(['/x.py'])
+    expect(back.dismissed).toEqual(['old one'])
+    expect(back.pendingNotes).toEqual(['note'])
+    expect(back.goal).toBeNull()
+    expect(back.suggested).toMatchObject({ by: 'haiku', turn: 0, title: null, outstanding: [], threads: ['A thread'], done: ['k2'] })
+    // The map that comes back works: the pane's readers and the reducers run over it.
+    expect(visibleSuggestions(back).threads).toEqual(['A thread'])
+    expect(alignmentLine(back)).toContain('[k2] "Mine"')
+    expect(hydrate({ v: 2, requests: 'x', tasks: null, suggested: 'y' }, 'model-session', ROOT, NOW).tasks).toEqual([])
+  })
+})
+
+describe('activity', () => {
+  test('each row gets an id no row in the map has, also after saved rows came back', () => {
+    const add = (s: AtlasState, label: string) => startActivity(s, { kind: 'read', label, at: NOW, agent: null })
+    let [first, s] = add(blank(), 'Read a.py')
+    let second: string
+    ;[second, s] = add(s, 'Read b.py')
+    expect([first, second]).toEqual(['a1', 'a2'])
+    s = endActivity(endActivity(s, first, 'done', NOW + 1), second, 'failed', NOW + 2)
+    // A restart: the saved rows are back, and the module that numbered them is gone.
+    const back = hydrate(JSON.parse(JSON.stringify(s)), 'model-session', ROOT, NOW + 10)
+    let third: string
+    let after: AtlasState
+    ;[third, after] = add(back, 'Read c.py')
+    expect(third).toBe('a3')
+    after = endActivity(after, third, 'done', NOW + 20)
+    expect(after.activity.map(a => [a.id, a.state, a.endedAt])).toEqual([['a1', 'done', NOW + 1], ['a2', 'failed', NOW + 2], ['a3', 'done', NOW + 20]])
+    // Ending a row that has left the list changes nothing.
+    expect(endActivity(after, 'a99', 'done', NOW + 30)).toBe(after)
   })
 })
 
@@ -394,19 +536,33 @@ describe('tasks sent to Claude, and tasks closed without you', () => {
     expect(agentFinished(s, 'agent-other', 'answer', 'x', NOW + 1)).toBe(s)
   })
 
-  test('summaries close finished tasks, but not one you reopened, one still queued, or one with a background agent', () => {
+  test('a summary closes no task: it offers, but not for one you kept open, one still queued, or one with a background agent', () => {
     const summary = (done: string[]) => ({ title: null, goal: null, now: null, outstanding: [], threads: [], done })
     let s = addTask(addTask(addTask(mine(), 'Queued task', 'you', null, 'pending', NOW), 'Agent task', 'you', null, 'pending', NOW), 'Plain task', 'you', null, 'pending', NOW)
+    s = addTask(s, 'Explore code', 'agent', 'a1', 'running', NOW)
     s = dispatchTask(s, 'k2', 'ask', NOW)
     s = dispatchTask(s, 'k3', 'background', NOW)
-    s = applySuggested(s, summary(['k1', 'k2', 'k3', 'k9']), 'haiku', NOW + 1)
-    expect(s.tasks.map(t => [t.id, t.status, t.closedBy ?? null])).toEqual([['k1', 'done', 'summary'], ['k2', 'running', null], ['k3', 'running', null], ['k4', 'pending', null]])
-    s = setTask(s, 'k1', 'pending', NOW + 2)
-    expect(s.tasks[0]).toMatchObject({ status: 'pending', keepOpen: true, closedBy: null })
-    s = applySuggested(s, summary(['k1']), 'haiku', NOW + 3)
-    expect(s.tasks[0]?.status).toBe('pending')
-    // Claude's own report still closes it.
-    s = applyReports(s, 'Done now.\nAtlas: done k1', NOW + 4)
+    s = applySuggested(s, summary(['k1', 'k2', 'k3', 'k5', 'k9']), 'haiku', NOW + 1)
+    // Every task is as it was: nothing closed, nothing marked as closed by a summary.
+    expect(s.tasks.map(t => [t.id, t.status, t.closedBy ?? null])).toEqual([['k1', 'pending', null], ['k2', 'running', null], ['k3', 'running', null], ['k4', 'pending', null], ['k5', 'running', null]])
+    expect(s.tasks.map(t => looksFinished(s, t))).toEqual([true, false, false, false, false])
+    // Once Claude has the queued task in a turn, the offer shows on it too.
+    s = startRequest(s, 'Atlas task k2: Queued task', NOW + 2)
+    expect(looksFinished(s, s.tasks[1]!)).toBe(true)
+    // "Still open" stops the offer, also from the next summary; Done by your press closes as yours.
+    s = keepTaskOpen(s, 'k1')
+    expect(keepTaskOpen(s, 'k1')).toBe(s)
+    s = applySuggested(s, summary(['k1', 'k2']), 'haiku', NOW + 3)
+    expect(s.tasks.map(t => looksFinished(s, t))).toEqual([false, true, false, false, false])
+    s = setTask(s, 'k2', 'done', NOW + 4)
+    expect(s.tasks[1]).toMatchObject({ status: 'done', closedBy: null })
+    expect(looksFinished(s, s.tasks[1]!)).toBe(false)
+    // A task version 0.3 closed from a summary can still be reopened, and then stays open.
+    const old = { ...s, tasks: s.tasks.map(t => (t.id === 'k4' ? { ...t, status: 'done' as const, closedBy: 'summary' as const } : t)) }
+    const reopened = setTask(old, 'k4', 'pending', NOW + 5)
+    expect(reopened.tasks[3]).toMatchObject({ status: 'pending', keepOpen: true, closedBy: null })
+    // Claude's own report still closes a task you kept open.
+    s = applyReports(s, 'Done now.\nAtlas: done k1', NOW + 6)
     expect(s.tasks[0]).toMatchObject({ status: 'done', closedBy: 'claude' })
   })
 

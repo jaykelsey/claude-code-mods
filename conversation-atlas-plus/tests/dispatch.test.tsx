@@ -226,19 +226,19 @@ describe('suggestions say what they are', () => {
     await ui.press({ key: 'st-add' })
     let sent = await typed($, 'go on')
     expect(sent.context).toEqual([
-      `Conversation Atlas, set or accepted by the user for this session: open tasks [k1] "Email the finance team"; [k2] "${LONG_TASK}" (a suggestion the user accepted). When you finish one of these tasks, end your reply with the line "Atlas: done <id>".`,
+      `Conversation Atlas, set or accepted by the user for this session: open tasks [k2] "Email the finance team"; [k3] "${LONG_TASK}" (a suggestion the user accepted). When you finish one of these tasks, end your reply with the line "Atlas: done <id>".`,
     ])
     await ui.press({ key: 'goal-pin' })
     sent = await typed($, 'and on')
-    expect(sent.context?.[0]).toContain(`goal "${LONG_GOAL}" (a suggestion the user accepted). open tasks [k1] "Email the finance team"; [k2]`)
+    expect(sent.context?.[0]).toContain(`goal "${LONG_GOAL}" (a suggestion the user accepted). open tasks [k2] "Email the finance team"; [k3]`)
     // The task opened from its row says where it came from.
-    await ui.press({ key: 'task-k2-b' })
+    await ui.press({ key: 'task-k3-b' })
     expect(await drawn(ui)).toContain('a suggestion you accepted')
     // A goal you type yourself is yours again.
     await run($, 'goal Ship the report')
     await run($, 'drop 2')
     sent = await typed($, 'and on')
-    expect(sent.context).toEqual(['Conversation Atlas, set by the user for this session: goal "Ship the report". open tasks [k1] "Email the finance team". When you finish one of these tasks, end your reply with the line "Atlas: done <id>".'])
+    expect(sent.context).toEqual(['Conversation Atlas, set by the user for this session: goal "Ship the report". open tasks [k2] "Email the finance team". When you finish one of these tasks, end your reply with the line "Atlas: done <id>".'])
     await ui.unmount()
   })
 

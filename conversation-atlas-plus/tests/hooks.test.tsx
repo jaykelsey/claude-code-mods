@@ -41,7 +41,9 @@ function host(on: any, opts: HostOptions = {}) {
   on('store.keys', () => ({ value: [...store.keys()] }))
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', (_$: any, e: any) => ({ sessionId: e.sessionId }))
-  on('session.load', () => ({ value: { id: session.id } }))
+  // The kit lets a test answer a swap only with { skip }: the id is the engine's own to give.
+  on('session.load', () => ({ skip: 'the test host swaps no conversation' }))
+  on('classic.SessionStart', () => ({}))
   on('session.id', () => ({ value: session.id }))
   on('session.root', () => ({ value: ROOT }))
   on('session.messages', () => ({ value: session.messages }))
@@ -417,8 +419,10 @@ describe('sessions and storage', () => {
         index: [{ id: 'older', root: ROOT, title: 'Status dashboard', goal: 'Cap rate at $75', open: 3, questions: 1, turns: 9, lastActive: NOW - 3_600_000 }],
       },
       sessions: [
-        { sessionId: 'local_1', title: 'Token usage mod', status: 'working', lastActivityAt: NOW - 60_000 },
+        { sessionId: 'local_1', title: 'Token usage mod', status: 'working', lastActivityAt: NOW - 60_000, cwd: `${ROOT}/mods` },
         { sessionId: 'local_2', title: 'Another folder', cwd: '/elsewhere' },
+        // A row that names no folder is not known to be in this one.
+        { sessionId: 'local_3', title: 'Folder unknown', status: 'idle', lastActivityAt: NOW - 30_000 },
       ],
     })
     await start($, clock)
@@ -433,6 +437,7 @@ describe('sessions and storage', () => {
       expect(text).toContain('3 open')
       expect(text).toContain('Token usage mod')
       expect(text).not.toContain('Another folder')
+      expect(text).not.toContain('Folder unknown')
       await ui.unmount()
     }
   })
@@ -533,7 +538,6 @@ describe('watching never breaks what it watches', () => {
     await start($, clock)
     await turn($, 't1', 'Start a session for the CI fix')
     const ran = (await $.tool.call({ tool: 'mcp__ccd_session__start_session', title: 'Fix CI' } as any)) as any
-    console.log('RAN', Object.keys(ran), ran.deny, ran.isError, typeof ran.result, ran.result && Object.keys(ran.result))
     expect(ran.deny).toBeUndefined()
     expect(ran.isError).not.toBe(true)
     expect(ran.result.note).toBe('Started local_abcdef12-3456')
@@ -611,24 +615,25 @@ describe('reloads and /clear', () => {
     const summary = JSON.stringify({ title: 'Usage report', goal: 'Ship a usage report', now: 'Fitting models', outstanding: ['Validate the holdout'], threads: [] })
     const { clock, store, calls, session } = host(on, { summary, summaryDelayMs: 5_000 })
     await start($, clock)
+    await run($, 'task Write the holdout report')
     await turn($, 't1', 'Report usage for EU')
     await reply($, 't1', 'Started the fit.')
     await clock.advance(3_000)
     // The summary is on its way and has not answered.
     expect(calls.complete).toHaveLength(1)
     const ui = await mount($, 'desktop')
+    await ui.press({ key: 'task-k1-b' })
     expect(await drawn(ui)).toContain('Report usage for EU')
 
     await $.session.end({ reason: 'clear', sessionId: 'host-session', resume: { id: 'host-session' } } as any)
-    // A press before the new session is bound: there is no map to change.
-    await ui.press({ key: 'goal-edit' })
-    await ui.input({ key: 'goal-input', text: 'A goal typed too late' })
+    // A press on the pane as it still stands, before the new session is bound: there is no map to change.
+    await ui.press({ key: 'task-k1-done' })
     session.id = 'fresh-session'
-    await $.session.load({ messages: [] } as any)
+    await $.classic.SessionStart({ source: 'clear' } as any)
 
     let text = await drawn(ui)
     expect(text).not.toContain('Report usage for EU')
-    expect(text).not.toContain('A goal typed too late')
+    expect(text).not.toContain('Write the holdout report')
     expect(text).toContain('No goal yet')
     expect(text).toContain('Nothing yet. Ask Claude something.')
 
@@ -642,10 +647,21 @@ describe('reloads and /clear', () => {
     expect(await run($, 'goal')).toContain('No goal yet')
     await ui.unmount()
 
-    // The old session's map was saved as it stood, under its own id.
-    expect((store.get('s:host-session') as any).requests.map((r: any) => r.text)).toEqual(['Report usage for EU'])
-    expect((store.get('s:host-session') as any).goal).toBeNull()
-    expect(store.has('s:')).toBe(false)
+    // The old session's map was saved as it stood, under its own id, and nothing under an empty one.
+    const old = store.get('s:host-session') as any
+    expect(old.requests.map((r: any) => r.text)).toEqual(['Report usage for EU'])
+    expect(old.tasks.map((t: any) => [t.text, t.status])).toEqual([['Write the holdout report', 'pending']])
+    expect(old.suggested).toBeNull()
+    expect([...store.keys()].filter(k => k.startsWith('s:')).sort()).toEqual(['s:fresh-session', 's:host-session'])
+    expect((store.get('index') as any[]).map(r => r.id).sort()).toEqual(['fresh-session', 'host-session'])
+  })
+
+  test('a swap that is refused leaves the map where it was', { timeoutMs: 20_000 }, async ($, on) => {
+    const { clock } = host(on)
+    await start($, clock)
+    await turn($, 't1', 'Report usage for EU')
+    expect(await $.session.load({ messages: [] } as any)).toEqual({ skip: 'the test host swaps no conversation' })
+    expect(await drawn(await mount($, 'terminal'))).toContain('Report usage for EU')
   })
 })
 
