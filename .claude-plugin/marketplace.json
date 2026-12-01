@@ -8,12 +8,12 @@
     {
       "name": "agent-radar",
       "source": "./agent-radar",
-      "description": "Pixel-art studio view of your subagents with status cards, a cross-session office building, and a local router that picks each subagent's model and effort. Sends nothing out."
+      "description": "Pixel-art studio view of your subagents with status cards, a cross-session office building, and a local router that picks model and effort for a subagent call that names none. Sends nothing out."
     },
     {
       "name": "clawd",
       "source": "./clawd",
-      "description": "A pixel mascot in the band above the prompt that reacts to what the session is doing. Sends nothing out."
+      "description": "A pixel mascot in the band above the prompt that reacts to what the session is doing, with optional sounds. Sends nothing out."
     },
     {
       "name": "context-keeper",
