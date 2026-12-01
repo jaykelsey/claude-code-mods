@@ -20,7 +20,17 @@ function asItems(value: unknown): Item[] {
 
 const num = (value: unknown, fallback = 0): number => (typeof value === 'number' && Number.isFinite(value) ? value : fallback)
 
-const textOf = (item: Item): string => (typeof item === 'string' ? item : item.children.map(textOf).join(''))
+/**
+ * What stands for the engine's own drawing. What `next(e)` answered sits in a hook's
+ * tree as `{ type: 'engine', ref }`: the engine holds the drawing and the tree only
+ * names it, so this renderer cannot read it and draws this one line in its place. A
+ * test reads what is beneath with the mounted drawing's `find`.
+ */
+export const BENEATH = '(engine)'
+
+const isEngine = (item: Item): boolean => typeof item !== 'string' && item.type === 'engine'
+
+const textOf = (item: Item): string => (typeof item === 'string' ? item : isEngine(item) ? BENEATH : item.children.map(textOf).join(''))
 
 const pad = (text: string, width: number): string => (text.length >= width ? text.slice(0, width) : text + ' '.repeat(width - text.length))
 
@@ -32,7 +42,7 @@ function frame(el: El): { border: number; padX: number } {
 
 function natural(item: Item): number {
   if (typeof item === 'string') return item.length
-  if (item.type === 'Text') return textOf(item).length
+  if (item.type === 'Text' || isEngine(item)) return textOf(item).length
   if (item.type === 'Button') return String(item.props['label'] ?? '').length + 4
   if (item.props['width'] !== undefined) return num(item.props['width'])
   const { border, padX } = frame(item)

@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { Ledger, Limit, Live } from '../types'
-import { barParts, fmtClock, fmtTokens, fmtUsd, shortModel, wrapWords } from './format'
+import { barParts, fmtClock, fmtPct, fmtRate, fmtTokens, fmtUsd, fmtUsdAtLeast, shortModel, wrapWords } from './format'
 import {
+  ENDED,
+  GONE_GRACE,
   MAX_AGENTS,
+  SAMPLE_CAP,
   ZERO,
   addSample,
   alertsFor,
@@ -15,26 +18,31 @@ import {
   checkLedger,
   compactAtPct,
   costOf,
+  costStepOf,
   ctxLevel,
   emptyLedger,
   emptyLive,
+  endTurn,
   footerLine,
   noteMissing,
   parseMeterArgs,
   prune,
   project,
   recordTurn,
+  sessionUsd,
   settle,
+  spendOf,
   statusLine,
   syncAgents,
   totalTally,
   turnUsd,
   turnsLeft,
+  unpriced,
   windowChip,
   windowState,
 } from './ledger'
 import type { Sighting } from './ledger'
-import { modelKey, priceFor } from './prices'
+import { PRICES, PRICES_AS_OF, PRICES_STALE_DAYS, isPriceStale, modelKey, priceAgeDays, priceFor } from './prices'
 
 const MIN = 60_000
 const HOUR = 3_600_000
@@ -73,17 +81,80 @@ describe('prices', () => {
     expect(turnUsd(use(1, 1, 1, 1, 'claude-opus-9'))).toBeUndefined()
   })
 
+  test('a provider spelling of a known id finds the same row', () => {
+    // Amazon Bedrock: `anthropic.`, behind a region, with a version at the end.
+    expect(priceFor('anthropic.claude-opus-5-5')?.id).toBe('claude-opus-5-5')
+    expect(priceFor('us.anthropic.claude-fable-5-2')?.id).toBe('claude-fable-5-2')
+    expect(priceFor('global.anthropic.claude-fable-5-2')?.id).toBe('claude-fable-5-2')
+    expect(priceFor('us.anthropic.claude-haiku-4-5-20251001-v1:0')?.id).toBe('claude-haiku-4-5')
+    expect(priceFor('anthropic.claude-sonnet-5-5-v1:0')?.id).toBe('claude-sonnet-5-5')
+    // Google Cloud: the date after an `@`.
+    expect(priceFor('claude-haiku-4-5@20251001')?.id).toBe('claude-haiku-4-5')
+    // A context suffix, alone and on a provider id.
+    expect(priceFor('claude-fable-5-2[1m]')?.id).toBe('claude-fable-5-2')
+    expect(priceFor('us.anthropic.claude-opus-5-v1:0[1m]')?.id).toBe('claude-opus-5')
+    expect(modelKey('  US.Anthropic.Claude-Mythos-5-2-v1:0  ')).toBe('claude-mythos-5-2')
+  })
+
+  test('a provider spelling of an unknown id is still not guessed', () => {
+    expect(priceFor('us.anthropic.claude-opus-5-6-v1:0')).toBeUndefined()
+    expect(priceFor('anthropic.claude-opus-5-5-fast')).toBeUndefined()
+    expect(priceFor('claude-opus-9@20270101')).toBeUndefined()
+    expect(priceFor('claude-fable-5-3')).toBeUndefined()
+    expect(modelKey('anthropic.claude-3-5-sonnet-20241022-v2:0')).toBe('claude-3-5-sonnet')
+    expect(priceFor('anthropic.claude-3-5-sonnet-20241022-v2:0')).toBeUndefined()
+  })
+
+  test('Fable 5.2 and Mythos 5.2 have their row, so a turn on them costs dollars', () => {
+    for (const id of ['claude-fable-5-2', 'claude-mythos-5-2']) {
+      expect(priceFor(id)).toMatchObject({ in: 8, out: 40, r: 0.2, w5: 10, w1: 16 })
+    }
+    // 1000 x $8 + 500 x $40 + 10000 x $0.20 + 2000 x $10 = $50,000 per million
+    near(turnUsd(use(1000, 500, 10_000, 2000, 'claude-fable-5-2')) ?? -1, 0.05)
+    const ledger = recordTurn(emptyLedger(), { usage: use(1000, 500, 10_000, 2000, 'claude-fable-5-2'), now: T0 })
+    near(ledger.main.usd, 0.05)
+    expect(ledger.main.np).toBe(0)
+  })
+
   test('cache reads keep their own price per model', () => {
+    expect(priceFor('claude-fable-5-2')?.r).toBe(0.2)
     expect(priceFor('claude-fable-5-1')?.r).toBe(0.25)
     expect(priceFor('claude-fable-5')?.r).toBe(1)
     expect(priceFor('claude-opus-5-5')?.r).toBe(0.2)
     expect(priceFor('claude-opus-5')?.r).toBe(0.5)
+    expect(priceFor('claude-sonnet-5-5')?.r).toBe(0.1)
+    expect(priceFor('claude-sonnet-5')?.r).toBe(0.2)
     expect(priceFor('claude-haiku-4-5')?.r).toBe(0.1)
   })
 
-  test('the Sonnet 5.5 cache-read conflict and the Haiku 5.5 tier are flagged in the table', () => {
-    expect(priceFor('claude-sonnet-5-5')?.note).toContain('$0.10')
+  test('Sonnet 5.5 reads the cache at $0.10 with no caveat, and the Haiku 5.5 tier is flagged', () => {
+    expect(priceFor('claude-sonnet-5-5')).toMatchObject({ in: 2, out: 10, r: 0.1, w5: 2.5, w1: 4 })
+    expect(priceFor('claude-sonnet-5-5')?.note).toBeUndefined()
+    expect(priceFor('claude-haiku-5-5')).toMatchObject({ in: 0.1, out: 0.5, r: 0.01, w5: 0.125, w1: 0.2 })
     expect(priceFor('claude-haiku-5-5')?.note).toContain('100k')
+    expect(priceFor('claude-haiku-5-5')?.note).toContain('$0.50 / $2.50')
+  })
+
+  test('a row the source does not state says so, and every row keeps the write multipliers', () => {
+    for (const id of ['claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5', 'claude-sonnet-4-5']) {
+      expect(priceFor(id)?.note, id).toContain('not in the')
+    }
+    for (const id of ['claude-opus-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5']) {
+      expect(priceFor(id)?.note, id).toBeUndefined()
+    }
+    for (const row of PRICES) {
+      near(row.w5, row.in * 1.25)
+      near(row.w1, row.in * 2)
+    }
+    expect(new Set(PRICES.map(row => row.id)).size).toBe(PRICES.length)
+  })
+
+  test('the table carries its date and says when it is old', () => {
+    expect(PRICES_AS_OF).toMatch(/^\d{4}-\d\d-\d\d$/)
+    const asOf = Date.parse(`${PRICES_AS_OF}T00:00:00Z`)
+    expect(priceAgeDays(asOf + 3 * 24 * HOUR)).toBe(3)
+    expect(isPriceStale(asOf + PRICES_STALE_DAYS * 24 * HOUR)).toBe(false)
+    expect(isPriceStale(asOf + (PRICES_STALE_DAYS + 1) * 24 * HOUR)).toBe(true)
   })
 
   test('one turn costs its four counts at their prices', () => {
@@ -92,6 +163,27 @@ describe('prices', () => {
     // 1000 x $4 + 500 x $20 + 10000 x $0.20 + 2000 x $5 = $26,000 per million
     near(costOf(price, use(1000, 500, 10_000, 2000)), 0.026)
     near(turnUsd(use(1000, 500, 10_000, 2000)) ?? -1, 0.026)
+  })
+
+  test('a cache write made for one hour costs the 1-hour price, the rest the 5-minute price', () => {
+    const price = priceFor('claude-opus-5-5')
+    if (price === undefined) throw new Error('no price')
+    const writes = (hour?: number, five?: number) => ({
+      ...use(0, 0, 0, 100_000),
+      ...(hour === undefined ? {} : { ephemeral_1h_input_tokens: hour }),
+      ...(five === undefined ? {} : { ephemeral_5m_input_tokens: five }),
+    })
+    // No split: all 100,000 at the 5-minute $5.
+    near(costOf(price, writes()), 0.5)
+    // 60,000 for one hour at $8 and 40,000 for five minutes at $5.
+    near(costOf(price, writes(60_000, 40_000)), 0.68)
+    // A write that names no lifetime goes at five minutes: 60,000 at $8, 30,000 named and 10,000 unnamed at $5.
+    near(costOf(price, writes(60_000, 30_000)), 0.68)
+    near(costOf(price, writes(100_000, 0)), 0.8)
+    // A split that says more than was written never prices more than was written.
+    near(costOf(price, writes(250_000, 0)), 0.8)
+    near(costOf(price, writes(-5, 0)), 0.5)
+    near(costOf(price, writes(Number.NaN, 0)), 0.5)
   })
 })
 
@@ -105,6 +197,37 @@ describe('format', () => {
     expect(fmtUsd(0.004)).toBe('<$0.01')
     expect(fmtUsd(3.4249)).toBe('$3.42')
     expect(fmtUsd(120.4)).toBe('$120')
+  })
+
+  test('billions of tokens read in B, and no tier spills into the next', () => {
+    expect(fmtTokens(3_900_000_000)).toBe('3.9B')
+    expect(fmtTokens(1_000_000_000)).toBe('1.0B')
+    expect(fmtTokens(999_999_999)).toBe('1.0B')
+    expect(fmtTokens(999_900_000)).toBe('999.9M')
+    expect(fmtTokens(999_999)).toBe('1.0M')
+    expect(fmtTokens(999_400)).toBe('999k')
+    expect(fmtTokens(9960)).toBe('10k')
+    expect(fmtTokens(999.6)).toBe('1.0k')
+    expect(fmtUsd(99.994)).toBe('$99.99')
+    expect(fmtUsd(99.996)).toBe('$100')
+  })
+
+  test('a number that is no number reads as a dash, never NaN', () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(fmtUsd(bad)).toBe('—')
+      expect(fmtUsdAtLeast(bad)).toBe('—')
+      expect(fmtTokens(bad)).toBe('—')
+      expect(fmtPct(bad)).toBe('—')
+      expect(fmtRate(bad)).toBe('—')
+    }
+    expect(fmtClock(Number.NaN)).toBe('--:--')
+  })
+
+  test('dollars that leave turns out read as at least', () => {
+    expect(fmtUsdAtLeast(1.2)).toBe('$1.20+')
+    expect(fmtUsdAtLeast(120.4)).toBe('$120+')
+    expect(fmtUsdAtLeast(0)).toBe('$0.00+')
+    expect(fmtUsdAtLeast(0.004)).toBe('$0.00+')
   })
 
   test('a bar fills in eighths of a cell and holds inside its track', () => {
@@ -232,6 +355,43 @@ describe('recording turns', () => {
     // reads save (4 - 0.2) x 1 = 3.8; the write costs (5 - 4) x 0.1 = 0.1 extra
     near(cacheNet(ledger), 3.7)
   })
+
+  test('one-hour writes are kept apart in the tally and cost the cache their own premium', () => {
+    const hourly = { ...use(0, 0, 1_000_000, 100_000), ephemeral_1h_input_tokens: 60_000, ephemeral_5m_input_tokens: 40_000 }
+    let ledger = recordTurn(emptyLedger(), { usage: hourly, now: T0 })
+    expect(ledger.main.w).toBe(100_000)
+    expect(ledger.main.w1).toBe(60_000)
+    // 1,000,000 reads at $0.20, 60,000 writes at $8, 40,000 at $5
+    near(ledger.main.usd, 0.2 + 0.48 + 0.2)
+    // reads save 3.8; writes cost (8 - 4) x 0.06 + (5 - 4) x 0.04 = 0.28 extra
+    near(cacheNet(ledger), 3.52)
+    ledger = recordTurn(ledger, { agentId: 'a1', usage: hourly, now: T0, sight: sight('a1') })
+    expect(totalTally(ledger).w1).toBe(120_000)
+    expect(ledger.models['claude-opus-5-5']?.w1).toBe(120_000)
+    // A tally with no one-hour write holds no `w1`, as one kept by an earlier version does.
+    const plain = recordTurn(emptyLedger(), { usage: use(0, 0, 0, 100), now: T0 })
+    expect('w1' in plain.main).toBe(false)
+    expect(totalTally(plain).w1).toBeUndefined()
+  })
+
+  test('unpriced turns are counted through every total, and a spend built on them is a floor', () => {
+    let ledger = recordTurn(emptyLedger(), { usage: use(0, 50_000, 0, 0), now: T0 })
+    expect(unpriced(ledger)).toBe(0)
+    expect(spendOf(ledger, emptyLive())).toEqual({ usd: 1, isFloor: false })
+    ledger = recordTurn(ledger, { usage: use(10, 10, 0, 0, 'claude-new-9'), now: T0 })
+    ledger = recordTurn(ledger, { agentId: 'a1', usage: use(10, 10, 0, 0, 'claude-new-9'), now: T0, sight: sight('a1') })
+    expect(unpriced(ledger)).toBe(2)
+    expect(ledger.win.np).toBe(1)
+    expect(buildTree(ledger).sub.np).toBe(2)
+    expect(spendOf(ledger, emptyLive())).toEqual({ usd: 1, isFloor: true })
+    // The engine's own total is not the meter's count: it is shown as it is.
+    expect(spendOf(ledger, { ...emptyLive(), usd: 7 })).toEqual({ usd: 7, isFloor: false })
+    // Nothing but unpriced turns is still something to show: at least $0.
+    const only = recordTurn(emptyLedger(), { usage: use(10, 10, 0, 0, 'claude-new-9'), now: T0 })
+    expect(spendOf(only, emptyLive())).toEqual({ usd: 0, isFloor: true })
+    expect(spendOf(emptyLedger(), emptyLive())).toBeUndefined()
+    near(sessionUsd({ ...ledger, base: 5 }), 6)
+  })
 })
 
 describe('the agent list', () => {
@@ -240,7 +400,8 @@ describe('the agent list', () => {
     expect(Object.keys(first.agents)).toEqual(['a1', 'a2'])
     expect(first.agents['a2']?.parent).toBe('a1')
     expect(syncAgents(first, [sight('a1'), sight('a2', { parent: 'a1' })], T0 + 1)).toBe(first)
-    expect(syncAgents(first, [], T0 + 1)).toBe(first)
+    // A list that was not read (a main-loop turn, a failed call) says nothing.
+    expect(syncAgents(first, undefined, T0 + 1)).toBe(first)
     const done = syncAgents(first, [sight('a1', { status: 'completed' })], T0 + 2)
     expect(done.agents['a1']?.status).toBe('completed')
     expect(anyBusy(first)).toBe(true)
@@ -274,6 +435,56 @@ describe('the agent list', () => {
     }
     expect(Object.keys(ledger.agents)).toHaveLength(MAX_AGENTS + 3)
     expect(ledger.foldedN).toBe(0)
+  })
+
+  test('an agent that leaves the list while running is taken as ended after the grace period', () => {
+    const seen = syncAgents(emptyLedger(), [sight('a1'), sight('idle-mate', { status: 'idle' }), sight('done', { status: 'completed' })], T0)
+    // The first read that misses it only marks it.
+    const missed = syncAgents(seen, [], T0 + 1000)
+    expect(missed.agents['a1']).toMatchObject({ status: 'running', gone: T0 + 1000 })
+    expect(missed.agents['idle-mate']).toMatchObject({ status: 'idle', gone: T0 + 1000 })
+    expect(missed.agents['done']?.gone).toBeUndefined()
+    expect(anyBusy(missed)).toBe(true)
+    // Inside the grace period nothing more happens, and the same read twice changes nothing.
+    expect(syncAgents(missed, [], T0 + GONE_GRACE)).toBe(missed)
+    // A read after it takes the agent as ended: nothing is busy, and the check can settle.
+    const ended = syncAgents(missed, [], T0 + 1000 + GONE_GRACE)
+    expect(ended.agents['a1']?.status).toBe(ENDED)
+    expect(ended.agents['idle-mate']?.status).toBe(ENDED)
+    expect(ended.agents['done']?.status).toBe('completed')
+    expect('gone' in (ended.agents['a1'] ?? {})).toBe(false)
+    expect(anyBusy(ended)).toBe(false)
+    expect(checkLedger({ ...ended, base: 0 }, 0).state).toBe('ok')
+    expect(syncAgents(ended, [], T0 + 10 * GONE_GRACE)).toBe(ended)
+  })
+
+  test('an agent the list names again is not gone, and a late turn still lands on an ended row', () => {
+    const seen = syncAgents(emptyLedger(), [sight('a1')], T0)
+    const missed = syncAgents(seen, [], T0 + 1000)
+    const back = syncAgents(missed, [sight('a1')], T0 + 2000)
+    expect(back.agents['a1']?.status).toBe('running')
+    expect('gone' in (back.agents['a1'] ?? {})).toBe(false)
+    // A resumed agent comes back under the same id after it was taken as ended.
+    const ended = syncAgents(missed, [], T0 + 1000 + GONE_GRACE)
+    const late = recordTurn(ended, { agentId: 'a1', usage: use(0, 1000, 0, 0), now: T0 + 3 * GONE_GRACE })
+    expect(late.agents['a1']?.t.n).toBe(1)
+    expect(late.agents['a1']?.status).toBe(ENDED)
+    expect(late.system.n).toBe(0)
+    const resumed = syncAgents(late, [sight('a1')], T0 + 4 * GONE_GRACE)
+    expect(resumed.agents['a1']?.status).toBe('running')
+  })
+
+  test('agents that left the list fold away, so the table does not grow past its cap', () => {
+    let ledger = emptyLedger()
+    for (let n = 0; n < MAX_AGENTS + 5; n += 1) {
+      ledger = recordTurn(ledger, { agentId: `a${n}`, usage: use(1, 1, 0, 0), now: T0 + n, sight: sight(`a${n}`) })
+    }
+    expect(Object.keys(ledger.agents)).toHaveLength(MAX_AGENTS + 5)
+    ledger = syncAgents(ledger, [], T0 + 1000)
+    ledger = syncAgents(ledger, [], T0 + 1000 + GONE_GRACE)
+    expect(Object.keys(ledger.agents)).toHaveLength(MAX_AGENTS)
+    expect(ledger.foldedN).toBe(5)
+    near(attributed(ledger), totalTally(ledger).usd)
   })
 })
 
@@ -337,18 +548,28 @@ describe('the check against the engine total', () => {
     expect(checkLedger(busy, 1).state).toBe('settling')
   })
 
-  test('settle sets the key and a base, and clears the footer window at a turn end', () => {
+  test('settle sets the key and a base once, and leaves the footer window alone', () => {
     let ledger = recordTurn(emptyLedger(), { agentId: 'g', usage: use(0, 50_000, 0, 0), now: T0 })
     expect(ledger.win.agents > 0).toBe(true)
-    ledger = settle(ledger, 77, 4, false)
+    ledger = settle(ledger, 77, 4)
     expect(ledger.key).toBe(77)
     near(ledger.base ?? -1, 3)
     expect(ledger.win.agents > 0).toBe(true)
-    ledger = settle(ledger, 99, 9, true)
-    expect(ledger.key).toBe(77)
-    near(ledger.base ?? -1, 3)
-    expect(ledger.win.agents).toBe(0)
-    expect(settle(ledger, 77, 4, true)).toBe(ledger)
+    const again = settle(ledger, 99, 9)
+    expect(again).toBe(ledger)
+    expect(again.win.agents > 0).toBe(true)
+  })
+
+  test('the end of the main turn clears the footer window, its unpriced count too', () => {
+    let ledger = recordTurn(emptyLedger(), { agentId: 'g', usage: use(0, 50_000, 0, 0), now: T0 })
+    ledger = recordTurn(ledger, { agentId: 'h', usage: use(0, 10, 0, 0, 'claude-new-9'), now: T0 })
+    expect(ledger.win).toEqual({ agents: 1, np: 1 })
+    const ended = endTurn(ledger)
+    expect(ended.win).toEqual({ agents: 0 })
+    near(ended.system.usd, 1)
+    expect(endTurn(ended)).toBe(ended)
+    const unpricedOnly = recordTurn(emptyLedger(), { agentId: 'h', usage: use(0, 10, 0, 0, 'claude-new-9'), now: T0 })
+    expect(endTurn(unpricedOnly).win).toEqual({ agents: 0 })
   })
 })
 
@@ -369,6 +590,38 @@ describe('window readings and the projection', () => {
     for (let n = 0; n < 40; n += 1) samples = addSample(samples, T0 + n * 6 * MIN, 10 + n)
     expect(samples).toHaveLength(24)
     expect(samples[23]?.[1]).toBe(49)
+  })
+
+  test('a burst of readings thins out and still gives a pace', () => {
+    // Agents fan out: a new reading every 20 seconds for 20 minutes, a point each.
+    let samples: [number, number][] = []
+    const reset = T0 + 3 * HOUR
+    let learning = 0
+    for (let n = 0; n <= 60; n += 1) {
+      const now = T0 + n * 20_000
+      samples = addSample(samples, now, 10 + n)
+      expect(samples.length <= SAMPLE_CAP).toBe(true)
+      if (n >= 30 && project(samples, now, reset).verdict === 'learning') learning += 1
+    }
+    // From ten minutes in there is always a pace, the oldest and the newest reading both kept.
+    expect(learning).toBe(0)
+    expect(samples).toHaveLength(SAMPLE_CAP)
+    expect(samples[0]).toEqual([T0, 10])
+    expect(samples[SAMPLE_CAP - 1]).toEqual([T0 + 60 * 20_000, 70])
+    for (let index = 1; index < samples.length; index += 1) {
+      expect((samples[index]?.[0] ?? 0) > (samples[index - 1]?.[0] ?? 0)).toBe(true)
+    }
+    // 60 points in 20 minutes is 180 an hour: full in 10 minutes, long before the reset.
+    const proj = project(samples, T0 + 60 * 20_000, reset)
+    expect(proj.verdict).toBe('full')
+    near(proj.perHour ?? -1, 180)
+  })
+
+  test('a reading more than an hour behind is the one let go', () => {
+    let samples: [number, number][] = [[T0 - 2 * HOUR, 1]]
+    for (let n = 0; n < SAMPLE_CAP; n += 1) samples = addSample(samples, T0 + n * 20_000, 10 + n)
+    expect(samples).toHaveLength(SAMPLE_CAP)
+    expect(samples[0]).toEqual([T0, 10])
   })
 
   test('it learns the pace first, then projects a full window before the reset', () => {
@@ -466,6 +719,24 @@ describe('a measure', () => {
     expect(same.limits['five_hour']?.d).toBe(1.4)
   })
 
+  test('a reading without a reset time keeps the last one only while it is still ahead', () => {
+    const resets = new Date(T0 + HOUR).toISOString()
+    const bare = usage({ rateLimits: [{ kind: 'five_hour', percentUsed: 62 }] })
+    let live = applyMeasure(emptyLive(), usage({ rateLimits: [{ kind: 'five_hour', percentUsed: 62, resetsAt: resets }] }), T0)
+    live = applyMeasure(live, bare, T0 + 30 * MIN)
+    expect(live.limits['five_hour']?.resetsAt).toBe(resets)
+    // Two hours on the reset is behind: it goes, and the window is no longer held as old.
+    live = applyMeasure(live, bare, T0 + 2 * HOUR)
+    const limit = live.limits['five_hour']
+    if (limit === undefined) throw new Error('no window')
+    expect('resetsAt' in limit).toBe(false)
+    expect(windowState(limit, T0 + 2 * HOUR).resets).toBeUndefined()
+    expect(windowState(limit, T0 + 2 * HOUR).pace).not.toBe('reading is old')
+    // A reset time the reading itself carries is taken as given.
+    live = applyMeasure(live, usage({ rateLimits: [{ kind: 'five_hour', percentUsed: 62, resetsAt: resets }] }), T0 + 3 * HOUR)
+    expect(live.limits['five_hour']?.resetsAt).toBe(resets)
+  })
+
   test('the growth per turn averages, and a compaction does not reset it', () => {
     let live = applyMeasure(emptyLive(), usage(), T0)
     live = applyMeasure(live, usage({ context: { tokens: 220_000, window: 1_000_000, percent: 22 } }), T0 + MIN)
@@ -518,6 +789,20 @@ describe('words', () => {
     expect(footerLine({ turnUsd: 0.31, out: 4200, hit: 0.94, agentsUsd: 0, session: 3.42 })).toBe('↳ $0.31 turn · $3.42 session (est.) · 4.2k out · 94% cached')
     expect(footerLine({ turnUsd: 0.31, out: 4200, hit: undefined, agentsUsd: 0.114, session: 3.42 })).toBe('↳ $0.31 turn + $0.11 agents · $3.42 session (est.) · 4.2k out')
     expect(footerLine({ turnUsd: undefined, out: 10, hit: 0, agentsUsd: 0.001, session: 0 })).toBe('↳ turn not priced · $0.00 session (est.) · 10 out · 0% cached')
+  })
+
+  test('a total that leaves unpriced turns out reads as at least, in the status entry and the footer', () => {
+    expect(statusLine(live(), 3.42, T0, true)).toBe('ctx 41% · 5h 62% · 7d 18% · $3.42+ est.')
+    expect(footerLine({ turnUsd: undefined, out: 10, hit: 0, agentsUsd: 0, session: 1.2, isSessionFloor: true })).toBe(
+      '↳ turn not priced · $1.20+ session (est.) · 10 out · 0% cached',
+    )
+    expect(footerLine({ turnUsd: 0.31, out: 10, hit: undefined, agentsUsd: 2, isAgentsFloor: true, session: 3.42, isSessionFloor: true })).toBe(
+      '↳ $0.31 turn + $2.00+ agents · $3.42+ session (est.) · 10 out',
+    )
+    // Agents that ran on an unpriced model alone still show: at least $0.
+    expect(footerLine({ turnUsd: 0.31, out: 10, hit: undefined, agentsUsd: 0, isAgentsFloor: true, session: 0.31, isSessionFloor: true })).toBe(
+      '↳ $0.31 turn + $0.00+ agents · $0.31+ session (est.) · 10 out',
+    )
   })
 })
 
@@ -598,6 +883,45 @@ describe('alerts', () => {
     out = alertsFor(live(undefined, undefined, 21), T0, out.next, 10)
     expect(out.toasts).toEqual(['Usage: session passed est. $20.00.'])
     expect(alertsFor(live(undefined, undefined, 99), T0, {}, 0).toasts).toEqual([])
+  })
+
+  test('with no memory the cost alert starts from where the ledger began, not from zero', () => {
+    // A /clear, a resume or a mod enabled mid-session: $35 was spent before this ledger.
+    const resumed: Ledger = { ...emptyLedger(1), base: 35 }
+    let out = alertsFor(live(undefined, undefined, 35.4), T0, {}, 10, resumed)
+    expect(out.toasts).toEqual([])
+    expect(out.next['cost']).toBe(3)
+    out = alertsFor(live(undefined, undefined, 41), T0, out.next, 10, resumed)
+    expect(out.toasts).toEqual(['Usage: session passed est. $40.00.'])
+    // A level crossed since the ledger began is still announced, whatever was spent before.
+    const fresh: Ledger = { ...emptyLedger(1), base: 7.5 }
+    expect(alertsFor(live(undefined, undefined, 12), T0, {}, 10, fresh).toasts).toEqual(['Usage: session passed est. $10.00.'])
+    expect(alertsFor(live(undefined, undefined, 12), T0, {}, 10).toasts).toEqual(['Usage: session passed est. $10.00.'])
+  })
+
+  test('with no engine total the cost alert goes by what the ledger counted', () => {
+    // 600,000 output tokens on Opus 5.5 at $20 per million: $12.
+    let ledger = recordTurn(emptyLedger(1), { usage: use(0, 400_000, 0, 0), now: T0 })
+    let out = alertsFor(live(undefined, undefined), T0, {}, 10, ledger)
+    expect(out.toasts).toEqual([])
+    ledger = recordTurn(ledger, { agentId: 'a1', usage: use(0, 200_000, 0, 0), now: T0, sight: sight('a1') })
+    out = alertsFor(live(undefined, undefined), T0, out.next, 10, ledger)
+    expect(out.toasts).toEqual(['Usage: session passed est. $10.00.'])
+    out = alertsFor(live(undefined, undefined), T0, out.next, 10, ledger)
+    expect(out.toasts).toEqual([])
+    // The engine's total wins where there is one.
+    expect(alertsFor(live(undefined, undefined, 3), T0, {}, 10, ledger).toasts).toEqual([])
+  })
+
+  test('the costAlertUsd option: unset takes the default, 0 or less and a number that is no amount mean off', () => {
+    expect(costStepOf(undefined, 10)).toBe(10)
+    expect(costStepOf('5', 10)).toBe(10)
+    expect(costStepOf(5, 10)).toBe(5)
+    expect(costStepOf(0.5, 10)).toBe(0.5)
+    expect(costStepOf(0, 10)).toBe(0)
+    expect(costStepOf(-3, 10)).toBe(0)
+    expect(costStepOf(Number.NaN, 10)).toBe(0)
+    expect(costStepOf(Number.POSITIVE_INFINITY, 10)).toBe(0)
   })
 
   test('no toast carries anything but numbers and times', () => {

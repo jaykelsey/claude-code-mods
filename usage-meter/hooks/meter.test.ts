@@ -3,9 +3,10 @@ import type { Engine, MockClock } from 'claude-code/testing'
 import type { AgentInfo, On, PaneOpenArgs, RenderElement, SessionUsage } from 'claude-code'
 
 import type { Ledger, Live, Ui, ViewId } from '../types'
-import { EMPTY_UI, emptyLedger, emptyLive, recordTurn, syncAgents } from './ledger'
+import { EMPTY_UI, ENDED, GONE_GRACE, checkLedger, emptyLedger, emptyLive, recordTurn, syncAgents } from './ledger'
+import { PRICES_AS_OF, PRICES_STALE_DAYS } from './prices'
 import { KEYS_HINT, bandModel, bandText, paneBlocks, paneLines, paneWidth, statusWords, summaryText } from './views'
-import { drawText } from './testkit/draw'
+import { BENEATH, drawText } from './testkit/draw'
 import type { ViewData } from './views'
 
 const SURFACES = ['terminal', 'desktop'] as const
@@ -24,6 +25,7 @@ const PANE = {
 
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 6,
   bodyColumns: 110,
@@ -74,6 +76,14 @@ function usageOf(over: Record<string, unknown> = {}): Record<string, unknown> {
     cost: { usd: 0 },
     ...over,
   }
+}
+
+/** What the engine answers where the host keeps no cost ledger: the same figures with no `cost`. */
+function withoutCost(): Record<string, unknown> {
+  const { cost, ...rest } = usageOf()
+  void cost
+
+  return rest
 }
 
 /** What stands for the engine beneath the plugin: it answers each event and op the mod uses. */
@@ -153,13 +163,15 @@ const use = (i: number, o: number, r: number, w: number, model = 'claude-opus-5-
   model,
 })
 
-const agent = (id: string, fields: Partial<AgentInfo> = {}): AgentInfo => ({
-  id,
-  description: 'Survey the repo',
-  type: 'Explore',
-  status: 'running',
-  ...fields,
-})
+/** An agent as the list names it, cut to the fields the meter reads. */
+const agent = (id: string, fields: Partial<AgentInfo> = {}): AgentInfo =>
+  ({
+    id,
+    description: 'Survey the repo',
+    type: 'Explore',
+    status: 'running',
+    ...fields,
+  }) as AgentInfo
 
 /** A turn ends. The answer is a marker string: it must never reach the state. */
 const complete = ($: Engine, fields: Record<string, unknown>) =>
@@ -423,6 +435,160 @@ describe('the hooks', () => {
     await measure($)
     expect(world.toasts).toEqual([])
   })
+
+  test('a negative costAlertUsd turns the cost alert off too', { options: { costAlertUsd: -5 } }, async ($, on) => {
+    const world = engine(on)
+    await start($)
+    world.usage = usageOf({ cost: { usd: 500 } })
+    await measure($)
+    expect(world.toasts).toEqual([])
+  })
+
+  test('a /clear does not announce again a cost level the session had passed before it', async ($, on) => {
+    const world = engine(on)
+    await start($)
+    world.usage = usageOf({ cost: { usd: 35 } })
+    await measure($)
+    expect(world.toasts).toEqual(['Usage: session passed est. $30.00.'])
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as never)
+    expect(uiOf(world).alerts).toEqual({})
+    // The engine keeps its total across the /clear: $35.50 after a first turn of $0.50.
+    world.usage = usageOf({ startedAt: 2, cost: { usd: 35.5 } })
+    await complete($, { usage: use(0, 25_000, 0, 0) })
+    await measure($)
+    expect(ledgerOf(world).base).toBe(35)
+    expect(world.toasts).toHaveLength(1)
+    world.usage = usageOf({ startedAt: 2, cost: { usd: 41 } })
+    await measure($)
+    expect(world.toasts).toEqual(['Usage: session passed est. $30.00.', 'Usage: session passed est. $40.00.'])
+  })
+
+  test('a resumed session, or a mod enabled mid-session, starts the cost alert from the cost it finds', async ($, on) => {
+    const world = engine(on)
+    world.usage = usageOf({ cost: { usd: 35 } })
+    await start($)
+    world.usage = usageOf({ cost: { usd: 35.2 } })
+    await measure($)
+    expect(world.toasts).toEqual([])
+    world.usage = usageOf({ cost: { usd: 40.1 } })
+    await measure($)
+    expect(world.toasts).toEqual(['Usage: session passed est. $40.00.'])
+  })
+
+  test('where the engine keeps no cost total, the cost alert goes by the count of the meter', async ($, on) => {
+    const world = engine(on)
+    world.usage = withoutCost()
+    await start($)
+    // 600,000 output tokens on Opus 5.5 at $20 per million: $12.
+    await complete($, { usage: use(0, 600_000, 0, 0) })
+    await measure($)
+    expect(liveOf(world).usd).toBeUndefined()
+    expect(world.toasts).toEqual(['Usage: session passed est. $10.00.'])
+    await measure($)
+    expect(world.toasts).toHaveLength(1)
+  })
+
+  test('a turn on Fable 5.2 is priced, under its plain id and under its Bedrock id', async ($, on) => {
+    const world = engine(on)
+    await start($)
+    // 1000 x $8 + 500 x $40 + 10000 x $0.20 + 2000 x $10 = $50,000 per million
+    const out = await complete($, { usage: use(1000, 500, 10_000, 2000, 'claude-fable-5-2') })
+    expect(out.text).toBe('↳ $0.05 turn · $0.05 session (est.) · 500 out · 77% cached')
+    const again = await complete($, { usage: use(1000, 500, 10_000, 2000, 'us.anthropic.claude-fable-5-2') })
+    expect(again.text).toBe('↳ $0.05 turn · $0.10 session (est.) · 500 out · 77% cached')
+    expect(Object.keys(ledgerOf(world).models)).toEqual(['claude-fable-5-2'])
+    expect(ledgerOf(world).main.np).toBe(0)
+  })
+
+  test('a turn hands its one-hour cache writes to the ledger, priced as one-hour', async ($, on) => {
+    const world = engine(on)
+    await start($)
+    const usage = { ...use(0, 0, 0, 100_000), ephemeral_5m_input_tokens: 40_000, ephemeral_1h_input_tokens: 60_000 }
+    // 60,000 at $8 and 40,000 at $5 on Opus 5.5: $0.68, not the $0.50 of an all-5-minute write.
+    const out = await complete($, { usage })
+    expect(out.text).toBe('↳ $0.68 turn · $0.68 session (est.) · 0 out · 0% cached')
+    expect(ledgerOf(world).main.w1).toBe(60_000)
+  })
+
+  test('a turn with no price marks the totals it is in as at least', async ($, on) => {
+    const world = engine(on)
+    world.usage = withoutCost()
+    await start($)
+    await complete($, { usage: use(0, 50_000, 0, 0) })
+    const out = await complete($, { usage: use(10, 20, 0, 0, 'claude-new-9') })
+    expect(out.text).toBe('↳ turn not priced · $1.00+ session (est.) · 20 out · 0% cached')
+    // No engine total here: the status entry, the band and /meter status show the meter's count, marked.
+    expect(world.statuses[world.statuses.length - 1]).toBe('ctx 41% · 5h 62% · 7d 18% · $1.00+ est.')
+    expect(bandText(dataNow(world), 110)).toContain('   $1.00+ est.   ')
+    expect((await $.command.run(meterArgs('status'))).text.split('\n')[0]).toBe('ctx 41% · 5h 62% · 7d 18% · $1.00+ est.')
+    const overview = paneLines(dataNow(world), 100).join('\n')
+    expect(overview).toContain('│ $1.00+ counted ')
+    expect(overview).toContain('▲ + = at least: 1 turn had no price (new-9), so their dollars are not counted')
+  })
+
+  test('agents on a model with no price mark the footer and their rows', async ($, on) => {
+    const world = engine(on)
+    world.listed = [agent('a1', { status: 'completed' })]
+    await start($)
+    await complete($, { agentId: 'a1', usage: use(10, 20, 0, 0, 'claude-new-9') })
+    const out = await complete($, { usage: use(0, 1000, 0, 0) })
+    expect(out.text).toBe('↳ $0.02 turn + $0.00+ agents · $0.02+ session (est.) · 1.0k out')
+    const agents = paneLines({ ...dataNow(world), ui: { ...EMPTY_UI, view: 'agents' } }, 100)
+    expect(agents).toContainEqual(expect.stringMatching(/^main \(this conversation\) +\$0\.02\+ +1$/))
+    expect(agents).toContainEqual(expect.stringMatching(/^└─ Explore · Survey the repo +new-9 +\$0\.00\+ +1 ✓ done$/))
+  })
+
+  test('a measure in the middle of a turn keeps the agents in the footer; the end of the main turn clears them', async ($, on) => {
+    const world = engine(on)
+    world.listed = [agent('a1', { status: 'completed' })]
+    await start($)
+    await complete($, { agentId: 'a1', usage: use(0, 100_000, 0, 0) })
+    // A rate-limit window moved a point while the main turn still runs, and the cost had grown.
+    await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [], changed: ['rateLimits', 'cost'] } as never)
+    expect(ledgerOf(world).win.agents > 0).toBe(true)
+    const out = await complete($, { usage: use(0, 1000, 0, 0) })
+    expect(out.text).toBe('↳ $0.02 turn + $2.00 agents · $2.02 session (est.) · 1.0k out')
+    expect(ledgerOf(world).win).toEqual({ agents: 0 })
+    const next = await complete($, { usage: use(0, 1000, 0, 0) })
+    expect(next.text).toBe('↳ $0.02 turn · $2.04 session (est.) · 1.0k out')
+    // A main turn that ends without usage closes the window as well.
+    await complete($, { agentId: 'a1', usage: use(0, 100_000, 0, 0) })
+    expect(ledgerOf(world).win.agents > 0).toBe(true)
+    await complete($, { usage: undefined, reason: 'aborted' })
+    expect(ledgerOf(world).win).toEqual({ agents: 0 })
+  })
+
+  test('an agent that leaves the list while it still reads running stops holding the check', async ($, on) => {
+    const world = engine(on)
+    world.listed = [agent('mate', { type: 'teammate' })]
+    await start($)
+    await complete($, { agentId: 'mate', usage: use(0, 50_000, 0, 0) })
+    world.usage = usageOf({ cost: { usd: 1 } })
+    // The engine drops a teammate from its list as it ends: the meter never sees it end.
+    world.listed = []
+    await measure($)
+    expect(ledgerOf(world).agents['mate']).toMatchObject({ status: 'running', gone: T0 })
+    expect(checkLedger(ledgerOf(world), 1).state).toBe('settling')
+    await world.clock.set(T0 + GONE_GRACE)
+    await measure($)
+    expect(ledgerOf(world).agents['mate']?.status).toBe(ENDED)
+    expect(checkLedger(ledgerOf(world), 1).state).toBe('ok')
+    const agents = paneLines({ ...dataNow(world), ui: { ...EMPTY_UI, view: 'agents' } }, 100)
+    expect(agents).toContainEqual(expect.stringMatching(/^└─ teammate · Survey the repo +opus-5\.5 +\$1\.00 +1 ○ ended$/))
+    expect(agents).toContain('○ ended = the agent left the list before the meter saw how it ended')
+  })
+
+  test('a list read that fails says nothing about who is gone', async ($, on) => {
+    const world = engine(on)
+    world.listed = [agent('a1')]
+    await start($)
+    world.listFails = true
+    await measure($)
+    await world.clock.set(T0 + 10 * GONE_GRACE)
+    await measure($)
+    expect(ledgerOf(world).agents['a1']?.status).toBe('running')
+    expect('gone' in (ledgerOf(world).agents['a1'] ?? {})).toBe(false)
+  })
 })
 
 describe('the views as text', () => {
@@ -510,6 +676,7 @@ describe('the views as text', () => {
     const tiles = lines.slice(top, top + 7).join('\n')
     expect(tiles).toContain('│ SPEND ')
     expect(tiles).toContain('│ $0.90 est. ')
+    expect(tiles).toContain('│ $0.50+ attributed ')
     expect(tiles).toContain('… 1 agent running')
     expect(tiles).toContain('│ CONTEXT ')
     expect(tiles).toContain('│ 41% of 1.0M ')
@@ -547,8 +714,10 @@ describe('the views as text', () => {
     expect(overview).toMatch(/Spend by model ─+/)
     expect(overview).toMatch(/opus-5\.5 +█+.*\$0\.\d\d +\d+%/)
     expect(overview).toMatch(/new-9 +unpriced +— *\n/)
-    expect(overview).toMatch(/main \$[\d.]+ · 2 agents \$[\d.]+ · system /)
-    expect(overview).toContain('prices as of 2026-10-07 · est. = engine estimate, not a bill')
+    // The main loop holds the one turn with no price: its dollars and the note say so.
+    expect(overview).toMatch(/main \$0\.03\+ · 2 agents \$0\.47 · system <\$0\.01\n/)
+    expect(overview).toContain('▲ + = at least: 1 turn had no price (new-9), so their dollars are not counted')
+    expect(overview).toContain(`prices as of ${PRICES_AS_OF} · est. = engine estimate, not a bill`)
     expect(overview).toContain(KEYS_HINT)
   })
 
@@ -557,16 +726,18 @@ describe('the views as text', () => {
     expect(wide).toContainEqual(expect.stringMatching(/^Model +Turns +Output +Cache read +Cache write +Uncached +Cost +Share$/))
     expect(wide).toContainEqual(expect.stringMatching(/^opus-5\.5 +3 +610 +15k +92k +6\.0k +\$0\.\d\d █/))
     expect(wide).toContainEqual(expect.stringMatching(/^new-9 +1 +5 +0 +0 +5 +— unpriced$/))
-    expect(wide).toContainEqual(expect.stringMatching(/^Total +5 +665 +15k +93k +6\.1k +\$0\.\d\d$/))
+    expect(wide).toContainEqual(expect.stringMatching(/^Total +5 +665 +15k +93k +6\.1k +\$0\.50\+$/))
     expect(text('models', 64)).toMatch(/\nModel +Turns +Output +Cost +Share\n/)
     expect(text('models', 40)).toMatch(/\nModel +Cost +Share\n/)
-    expect(text('models', 100)).toContain('prices as of 2026-10-07 · cache writes priced as 5-minute')
+    expect(text('models', 100)).toContain(`prices as of ${PRICES_AS_OF} · cache writes priced by lifetime, 5-minute or 1-hour`)
+    expect(text('models', 100)).toContain('▲ + = at least: 1 turn had no price (new-9), so their dollars are not counted')
+    expect(text('models', 100)).not.toContain('~')
   })
 
   test('the agents table rolls cost up the tree and marks status, a cold fork and the system loops', () => {
     const lines = text('agents', 100).split('\n')
     expect(lines).toContainEqual(expect.stringMatching(/^Agent +Model +Cost +Turns +Status$/))
-    expect(lines).toContainEqual(expect.stringMatching(/^main \(this conversation\) +\$[\d.]+ +2$/))
+    expect(lines).toContainEqual(expect.stringMatching(/^main \(this conversation\) +\$0\.50\+ +2$/))
     expect(lines).toContainEqual(expect.stringMatching(/^└─ Explore · Survey the repo +haiku-4\.5 +\$[\d.]+ +1 ✓ done$/))
     expect(lines).toContainEqual(expect.stringMatching(/^ {3}└─ fork · Review the diff +opus-5\.5 +\$[\d.]+ +1 ● running$/))
     expect(lines).toContainEqual(expect.stringMatching(/^ {9}▲ cold prefix \(hit 5%\)$/))
@@ -578,19 +749,56 @@ describe('the views as text', () => {
     const diag = text('diag')
     expect(diag).toMatch(/Ledger ─+/)
     expect(diag).toMatch(/Turns +5 with usage · 0 without/)
+    expect(diag).toMatch(/Unpriced +▲ 1 turn \(new-9\): totals marked \+ leave their dollars out/)
     expect(diag).toMatch(/Check +settling: 1 agent still running/)
     expect(diag).toMatch(/Unnamed loops +1 · ghost/)
     expect(diag).toContain('claude-new-9')
     expect(diag).toMatch(/Session ─+/)
     expect(diag).toMatch(/Account +subscription: the cost is an API-equivalent figure/)
     expect(diag).toMatch(/Prices ─+/)
-    expect(diag).toMatch(/Table +as of 2026-10-07/)
+    expect(diag).toMatch(new RegExp(`Table +as of ${PRICES_AS_OF}`))
+    expect(diag).toMatch(/Cache writes +1-hour writes at their own price, the rest as 5-minute · 1-hour: 0 of 93k\n/)
+    expect(diag).not.toContain('older than')
+  })
+
+  test('a price table past its age is said in words, in Diagnostics and on the overview', () => {
+    const asOf = Date.parse(`${PRICES_AS_OF}T00:00:00Z`)
+    const days = PRICES_STALE_DAYS + 15
+    const fresh = { ...busy(), now: asOf + 3 * 24 * HOUR }
+    expect(text('diag', 100, fresh)).toMatch(new RegExp(`Table +as of ${PRICES_AS_OF} · 3 days old\n`))
+    expect(text('overview', 100, fresh)).toContain(`prices as of ${PRICES_AS_OF} · est.`)
+    const old = { ...busy(), now: asOf + days * 24 * HOUR }
+    const diag = text('diag', 100, old)
+    expect(diag).toMatch(new RegExp(`Table +as of ${PRICES_AS_OF} · ${days} days old · ▲ older than ${PRICES_STALE_DAYS} days:`))
+    expect(diag.replace(/\s+/g, ' ')).toContain('a price may have changed and a newer model may be missing, so check the pricing page')
+    expect(text('overview', 100, old)).toContain(`prices as of ${PRICES_AS_OF} (${days} days old) · est.`)
+    for (const width of [24, 40, 72]) {
+      for (const each of paneLines({ ...old, ui: { ...old.ui, view: 'diag' } }, width)) expect(each.length <= width, `diag @ ${width}: "${each}"`).toBe(true)
+    }
+  })
+
+  test('the meter marks its own count where a turn had no price, and leaves the engine total as it is', () => {
+    const view = busy()
+    const { usd, ...live } = view.live
+    void usd
+    const own: ViewData = { ...view, live }
+    expect(bandText(own, 110)).toBe('◆ Usage   ctx ██▌░░░ 41%   5h ███▊░░ 62%   $0.50+ est.   [ Details ]')
+    expect(summaryText(own).split('\n')[0]).toBe('ctx 41% · 5h 62% · $0.50+ est.')
+    expect(text('overview', 100, own)).toContain('│ $0.50+ counted ')
+    expect(bandText(view, 110)).toContain('   $0.90 est.   ')
+    // With an engine total to check against, the check says what the gap is made of.
+    let ledger: Ledger = { ...emptyLedger(1), base: 0 }
+    ledger = recordTurn(ledger, { usage: use(0, 50_000, 0, 0), now: T0 })
+    ledger = recordTurn(ledger, { usage: use(0, 50_000, 0, 0, 'claude-new-9'), now: T0 })
+    const gap = data({ ledger, live: { ...emptyLive(), usd: 2 } })
+    expect(text('diag', 100, gap)).toMatch(/Check +✖ attributed \$1\.00\+ of \$2\.00 \(50%\) · unattributed \$1\.00 · 1 turn unpriced\n/)
   })
 
   test('status words always carry a glyph and a word', () => {
     expect(statusWords('running')).toBe('● running')
     expect(statusWords('waiting')).toBe('● running')
     expect(statusWords('idle')).toBe('○ idle')
+    expect(statusWords(ENDED)).toBe('○ ended')
     expect(statusWords('completed')).toBe('✓ done')
     expect(statusWords('failed')).toBe('✖ failed')
     expect(statusWords('killed')).toBe('✖ stopped')

@@ -631,7 +631,7 @@ function diagBlocks(d: ViewData, width: number): Block[] {
         ['Notes', plain(notes.length === 0 ? 'none for the models seen' : notes.join(' · '))],
         [
           'Cache writes',
-          plain(`1-hour writes at the 1-hour price, the rest as 5-minute · ${fmtTokens(hour)} of ${fmtTokens(all.w)} written for 1 hour`),
+          plain(`1-hour writes at their own price, the rest as 5-minute · 1-hour: ${fmtTokens(hour)} of ${fmtTokens(all.w)}`),
         ],
       ],
       width,
