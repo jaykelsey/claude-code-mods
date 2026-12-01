@@ -5,3 +5,4 @@ node_modules/
 .gauntlet/
 *.zip
 .claude/
+.pytest_cache/
