@@ -39,6 +39,8 @@ Then run `/reload-plugins`. A session that already runs an older version of a mo
 
 Each `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`. That folder is not in the repository: Claude Code writes it, with the API's type declarations, when it loads the mod from a folder (`claude --plugin-dir <mod>`). After that, `tsc -p <mod>` type-checks it.
 
+`.github/workflows/check.yml` runs all of this on every pull request, with the Claude Code version pinned.
+
 The tests are written against the build they were last run on. A newer Claude Code can change what the test kit does (on 2.1.333 the band above the prompt is one row per plugin, which several tests had to follow), so a failing test after an update may be the test and not the mod.
 
 Use the Claude Code binary at `$CLAUDE_CODE_EXECPATH`. An older `claude` on `PATH` may not know function hooks.

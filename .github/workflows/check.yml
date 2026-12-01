@@ -1,0 +1,50 @@
+# Validates and tests every mod. The mods' tests are written against one Claude Code build's
+# test kit, so the version is pinned: raise it on purpose, and expect to adjust a test or two.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.333
+
+jobs:
+  mod:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mod:
+          - agent-radar
+          - clawd
+          - context-keeper
+          - conversation-atlas-plus
+          - delegate
+          - mod-dock
+          - session-pulse
+          - usage-meter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}
+      - run: claude plugin validate ${{ matrix.mod }}
+      - run: claude plugin test ${{ matrix.mod }}
+
+  gauntlet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pip install pytest
+      - run: python -m pytest gauntlet/tests -q
+      - run: npm install -g @anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}
+      - run: claude plugin validate gauntlet
