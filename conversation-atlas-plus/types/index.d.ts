@@ -3,8 +3,8 @@
 // One map per session: your goal, what Claude is doing now, tasks, open questions, the conversation
 // (one row per request), activity, working files, and the sessions list. Everything comes from engine
 // events in this session, from what you set, or from a summary a Claude model made through this
-// session's own Anthropic client. The goal fills in by itself and a goal you set overrides it; other
-// summary items stay suggestions until you press Add or Track.
+// session's own Anthropic client. A summary sets two things by itself: the title, and the automatic
+// goal, which a goal you set overrides. Its other items stay suggestions until you press a button.
 
 export type AtlasTaskStatus = 'running' | 'pending' | 'done' | 'failed' | 'stopped'
 
@@ -22,14 +22,19 @@ export type AtlasTask = {
   at: number
   updatedAt: number
   turn: number
-  // Who closed it without you: Claude's "Atlas: done" line, or a summary. Absent when you or the engine did.
+  // Who closed it without you: Claude's "Atlas: done" line. Absent when you or the engine did.
+  // 'summary' is on tasks version 0.3 closed from a summary; summaries only offer to close one now.
   closedBy?: 'claude' | 'summary' | null
   // The last word on it: the first line of Claude's reply, or why it is not done.
   note?: string | null
   // Sent to Claude from Atlas, in this conversation (ask) or as a background agent.
   dispatch?: AtlasDispatch | null
-  // You reopened it after it closed without you: summaries leave it open from then on.
+  // You said it is still open, or reopened it after it closed without you: summaries stop offering
+  // to close it.
   keepOpen?: boolean
+  // A summary wrote its words and you accepted it (Add task, or Ask Claude on a suggestion). What goes
+  // on to Claude marks it as an accepted suggestion, not as words you typed.
+  accepted?: true
 }
 
 export type AtlasDispatch = {
@@ -100,9 +105,13 @@ export type AtlasFile = {
 export type AtlasGoal = {
   text: string
   at: number
+  // You did not type it: you pinned the summary's goal or Claude Code's /goal, or took the summary's
+  // reading. What goes on to Claude marks it as an accepted suggestion.
+  accepted?: true
 }
 
-// The latest summary. Its goal is the automatic goal; its lists are suggestions until you add them.
+// The latest summary. Its title names the session and its goal is the automatic goal; its lists are
+// suggestions until you add them.
 export type AtlasSuggested = {
   by: 'haiku' | 'claude'
   at: number
@@ -112,6 +121,8 @@ export type AtlasSuggested = {
   now: string | null
   outstanding: string[]
   threads: string[]
+  // Ids of your open tasks it reads as finished: offered on each task's row, closed only by your press.
+  done?: string[]
 }
 
 export type AtlasState = {
@@ -130,7 +141,8 @@ export type AtlasState = {
   // A goal set through Claude Code's own /goal (the ProposeGoal tool).
   claudeGoal: string | null
   suggested: AtlasSuggested | null
-  // Suggestions you dismissed, normalized, so a later summary does not offer them again.
+  // Suggestions you dismissed, by their normal form (letters and digits), so a later summary does not
+  // offer them again.
   dismissed: string[]
   requests: AtlasRequest[]
   tasks: AtlasTask[]

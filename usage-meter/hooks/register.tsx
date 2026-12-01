@@ -15,19 +15,23 @@ import {
   EMPTY_UI,
   alertsFor,
   applyMeasure,
-  attributed,
+  costStepOf,
   emptyLedger,
   emptyLive,
+  endTurn,
   footerLine,
   hitRate,
   noteMissing,
   parseMeterArgs,
   recordTurn,
+  sessionUsd,
   settle,
   sightOf,
+  spendOf,
   statusLine,
   syncAgents,
   turnUsd,
+  unpriced,
 } from './ledger'
 import type { Sighting } from './ledger'
 import { Band, Panel, bandModel, summaryText } from './views'
@@ -39,10 +43,6 @@ const PANE_TITLE = 'Usage'
 const ledger = atom({ plugin: 'usage-meter', key: 'ledger' } as const, emptyLedger())
 const live = atom({ plugin: 'usage-meter', key: 'live' } as const, emptyLive())
 const ui = atom({ plugin: 'usage-meter', key: 'ui' } as const, EMPTY_UI)
-
-function numberOption(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
-}
 
 const sameAlerts = (a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): boolean =>
   JSON.stringify(a) === JSON.stringify(b)
@@ -74,11 +74,12 @@ async function commitUi($: EngineInterface, fn: (value: Ui) => Ui): Promise<void
   await update($, ui, fn)
 }
 
-async function listAgents($: EngineInterface): Promise<Sighting[]> {
+/** The agent list as sightings, or undefined when it could not be read: a failed read says nothing about who is gone. */
+async function listAgents($: EngineInterface): Promise<Sighting[] | undefined> {
   try {
     return (await $.agent.list()).map(sightOf)
   } catch {
-    return []
+    return undefined
   }
 }
 
@@ -96,8 +97,8 @@ async function paint($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   const ledgerNow = await read($, ledger)
   const liveNow = await read($, live)
-  const mine = attributed(ledgerNow)
-  $.ui.status(statusLine(liveNow, liveNow.usd ?? (mine > 0 ? mine : undefined), now))
+  const spend = spendOf(ledgerNow, liveNow)
+  $.ui.status(statusLine(liveNow, spend?.usd, now, spend?.isFloor === true))
 }
 
 type Mode = 'turn' | 'agent' | 'refresh'
@@ -107,17 +108,18 @@ type Mode = 'turn' | 'agent' | 'refresh'
  * windows and the engine's cost total, then the agent list, the alerts and the status.
  * `turn` and `refresh` also take the local-estimate breakdown (no network).
  */
-async function measureNow($: EngineInterface, mode: Mode, costStep: number, isTurnEnd: boolean): Promise<void> {
+async function measureNow($: EngineInterface, mode: Mode, costStep: number): Promise<void> {
   const now = await $.clock.now()
   const usage = await $.session.usage(mode === 'agent' ? undefined : { breakdown: 'summary' })
   await commitLive($, value => applyMeasure(value, usage, now))
-  await commitLedger($, value => settle(value, usage.startedAt, usage.cost?.usd, isTurnEnd))
+  await commitLedger($, value => settle(value, usage.startedAt, usage.cost?.usd))
   const listed = await listAgents($)
   await commitLedger($, value => syncAgents(value, listed, now))
   if (mode !== 'refresh') {
     const liveNow = await read($, live)
     const uiNow = await read($, ui)
-    const out = alertsFor(liveNow, now, uiNow.alerts, costStep)
+    const ledgerNow = await read($, ledger)
+    const out = alertsFor(liveNow, now, uiNow.alerts, costStep, ledgerNow)
     await commitUi($, value => (sameAlerts(value.alerts, out.next) ? value : { ...value, alerts: out.next }))
     for (const text of out.toasts) $.ui.toast(text)
   }
@@ -129,10 +131,14 @@ async function startLedger($: EngineInterface, costStep: number, isForced: boole
   const usage = await $.session.usage()
   const base = usage.cost?.usd ?? 0
   await commitLedger($, value => (!isForced && value.key === usage.startedAt ? value : { ...emptyLedger(usage.startedAt), base }))
-  await measureNow($, 'refresh', costStep, true)
+  await measureNow($, 'refresh', costStep)
 }
 
-/** A /clear starts the conversation over: the count and the alert memory go. */
+/**
+ * A /clear starts the conversation over: the count and the alert memory go. The cost
+ * alert then starts from the base the new ledger takes, so where the engine keeps its
+ * total across the /clear, a level passed before it is not announced again.
+ */
 async function forget($: EngineInterface): Promise<void> {
   await commitLedger($, () => emptyLedger())
   await commitLive($, () => emptyLive())
@@ -151,14 +157,15 @@ async function noteTurn($: EngineInterface, turn: TurnFacts, costStep: number): 
     return
   }
   const now = await $.clock.now()
-  const listed = turn.agentId === undefined ? [] : await listAgents($)
-  const sight = listed.find(one => one.id === turn.agentId)
+  // The main loop is no agent: its turn reads no list.
+  const listed = turn.agentId === undefined ? undefined : await listAgents($)
+  const sight = listed?.find(one => one.id === turn.agentId)
   await commitLedger($, value => syncAgents(recordTurn(value, { agentId: turn.agentId, usage, now, sight }), listed, now))
   if (turn.agentId === undefined) {
     await paint($)
   } else {
     // A background agent can end after the main turn did, and no measure follows it.
-    await measureNow($, 'agent', costStep, false)
+    await measureNow($, 'agent', costStep)
   }
 }
 
@@ -176,7 +183,9 @@ async function footerFor($: EngineInterface, turn: TurnFacts): Promise<string | 
       out: usage.output_tokens,
       hit: hitRate(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens),
       agentsUsd: ledgerNow.win.agents,
-      session: (ledgerNow.base ?? 0) + attributed(ledgerNow),
+      isAgentsFloor: (ledgerNow.win.np ?? 0) > 0,
+      session: sessionUsd(ledgerNow),
+      isSessionFloor: unpriced(ledgerNow) > 0,
     })
   } catch {
     return undefined
@@ -188,7 +197,7 @@ async function showView($: EngineInterface, view: ViewId): Promise<void> {
 }
 
 async function refreshNow($: EngineInterface, costStep: number): Promise<void> {
-  await guard(() => measureNow($, 'refresh', costStep, false))
+  await guard(() => measureNow($, 'refresh', costStep))
 }
 
 async function openPane($: EngineInterface): Promise<void> {
@@ -200,7 +209,7 @@ async function statusText($: EngineInterface): Promise<string> {
 }
 
 export const register: Register = (on, options) => {
-  const costStep = numberOption(options['costAlertUsd'], 10)
+  const costStep = costStepOf(options['costAlertUsd'], 10)
 
   on('session.start', async ($, e, next) => {
     // Apart, so that one failing does not keep the others from starting.
@@ -253,12 +262,14 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     const ending = await next(e)
     const text = await footerFor($, facts)
+    // The footer's window closes here, with the main turn, and nowhere else.
+    await guard(() => commitLedger($, endTurn))
 
     return text === undefined ? ending : { ...ending, text }
   })
 
   on('session.measure', async ($, e, next) => {
-    await guard(() => measureNow($, 'turn', costStep, e.changed.includes('cost')))
+    await guard(() => measureNow($, 'turn', costStep))
 
     return next(e)
   })

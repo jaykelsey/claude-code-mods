@@ -37,6 +37,8 @@ export type World = {
   store: Map<string, unknown>
   /** True makes `$.agent.list()` throw. */
   listFails: boolean
+  /** True makes `$.store.get()` throw. */
+  storeFails: boolean
   /** A reason makes the engine refuse every spawn. */
   spawnDeny?: string
   /** How long the engine takes to start an agent, on the mock clock. */
@@ -56,10 +58,15 @@ export function engine(on: On): World {
     startedAt: 1,
     store: new Map(),
     listFails: false,
+    storeFails: false,
     spawnDelay: 0,
   }
   let spawns = 0
-  on('store.get', (_$, e) => ({ value: world.store.get(e.key) }))
+  on('store.get', (_$, e) => {
+    if (world.storeFails) throw new Error('the store is down')
+
+    return { value: world.store.get(e.key) }
+  })
   on('store.set', (_$, e) => {
     world.store.set(e.key, e.value)
 
@@ -124,7 +131,9 @@ export function engine(on: On): World {
 
 export let counter = 0
 export const start = ($: Engine) => $.session.start({ cwd: '/work' } as never)
-export const turnStart = ($: Engine) => $.turn.start({ text: 'go', turnId: `t${++counter}` } as never)
+/** A turn start. Give `agentId` for the start of a subagent's or a teammate's run, as the host raises it. */
+export const turnStart = ($: Engine, fields: Record<string, unknown> = {}) =>
+  $.turn.start({ text: 'go', turnId: `t${++counter}`, ...fields } as never)
 export const complete = ($: Engine, fields: Record<string, unknown> = {}) =>
   $.turn.complete({ answer: 'a full answer, long enough', durationMs: 10, isAborted: false, turnId: 't', reason: 'answer', ...fields } as never)
 export const step = async ($: Engine, fields: Record<string, unknown> = {}) => {
@@ -163,13 +172,26 @@ export const use = (i: number, o: number, r: number, w: number) => ({
   cache_creation_input_tokens: w,
   model: 'claude-haiku-5-5',
 })
-export const agent = (id: string, fields: Partial<AgentInfo> = {}): AgentInfo => ({
-  id,
-  description: 'x',
-  type: 'general-purpose',
-  status: 'running',
-  ...fields,
-})
+/** One row of the agent list, as the engine fills it for a running subagent. */
+export const agent = (id: string, fields: Partial<AgentInfo> = {}): AgentInfo =>
+  ({
+    id,
+    description: 'x',
+    type: 'general-purpose',
+    status: 'running',
+    kind: 'local_agent',
+    taskStatus: 'running',
+    label: 'x',
+    startTime: T0,
+    cwd: '/work',
+    tokenCount: 0,
+    tokenSamples: [],
+    hasRow: true,
+    ...fields,
+  }) as AgentInfo
+/** A teammate's row: it has an address in its team and is kept as a teammate task. */
+export const teammate = (id: string, fields: Partial<AgentInfo> = {}): AgentInfo =>
+  agent(id, { type: 'teammate', teammateId: `${id}@team`, kind: 'in_process_teammate', ...fields })
 
 export const countsOf = (world: World): Counts => fillCounts(world.state['counts'])
 export const gateOf = (world: World): Gate => fillGate(world.state['gate'])

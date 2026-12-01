@@ -6,35 +6,55 @@ export function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text
 }
 
-/** 950 is `950`, 4200 is `4.2k`, 41000 is `41k`, 3900000 is `3.9M`. */
-export function fmtTokens(count: number): string {
-  if (count < 1000) return `${Math.round(count)}`
-  if (count < 10_000) return `${(count / 1000).toFixed(1)}k`
-  if (count < 1_000_000) return `${Math.round(count / 1000)}k`
+/** What stands for a number that is no number (NaN, an infinity): no view prints `NaN`. */
+export const NO_NUMBER = '—'
 
-  return `${(count / 1_000_000).toFixed(1)}M`
+/**
+ * 950 is `950`, 4200 is `4.2k`, 41000 is `41k`, 3900000 is `3.9M`, 3900000000 is `3.9B`.
+ * A tier ends where its rounding would spill into the next: 999,999 is `1.0M`, not `1000k`.
+ */
+export function fmtTokens(count: number): string {
+  if (!Number.isFinite(count)) return NO_NUMBER
+  if (count < 999.5) return `${Math.round(count)}`
+  if (count < 9950) return `${(count / 1000).toFixed(1)}k`
+  if (count < 999_500) return `${Math.round(count / 1000)}k`
+  if (count < 999_950_000) return `${(count / 1_000_000).toFixed(1)}M`
+
+  return `${(count / 1_000_000_000).toFixed(1)}B`
 }
 
 /** `$0.31`, `$3.42`, `<$0.01`, `$120`. */
 export function fmtUsd(usd: number): string {
+  if (!Number.isFinite(usd)) return NO_NUMBER
   if (usd <= 0) return '$0.00'
   if (usd < 0.01) return '<$0.01'
-  if (usd < 100) return `$${usd.toFixed(2)}`
+  if (usd < 99.995) return `$${usd.toFixed(2)}`
 
   return `$${Math.round(usd)}`
 }
 
+/**
+ * Dollars that leave some turns out: `$1.20+`, "at least". A total that holds a turn
+ * with no price reads this way, so it is never shown as complete. Under a cent: `$0.00+`.
+ */
+export function fmtUsdAtLeast(usd: number): string {
+  if (!Number.isFinite(usd)) return NO_NUMBER
+
+  return `${usd < 0.01 ? '$0.00' : fmtUsd(usd)}+`
+}
+
 /** A whole percentage, `41%`. */
-export const fmtPct = (pct: number): string => `${Math.round(pct)}%`
+export const fmtPct = (pct: number): string => (Number.isFinite(pct) ? `${Math.round(pct)}%` : NO_NUMBER)
 
 /** `0.912` is `91%`. */
-export const fmtRate = (rate: number): string => `${Math.round(rate * 100)}%`
+export const fmtRate = (rate: number): string => (Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : NO_NUMBER)
 
 const two = (n: number): string => (n < 10 ? `0${n}` : `${n}`)
 
-/** The local time of day for a time in ms: `16:40`. */
+/** The local time of day for a time in ms: `16:40`. A time that is no time reads `--:--`. */
 export function fmtClock(ms: number): string {
   const at = new Date(ms)
+  if (Number.isNaN(at.getTime())) return '--:--'
 
   return `${two(at.getHours())}:${two(at.getMinutes())}`
 }

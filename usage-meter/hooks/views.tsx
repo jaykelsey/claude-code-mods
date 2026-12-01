@@ -11,7 +11,9 @@ import type { Elements } from 'claude-code'
 
 import type { AgentRow, Ledger, Live, Tally, Ui, ViewId } from '../types'
 import {
+  ENDED,
   GLYPH,
+  ZERO,
   attributed,
   buildTree,
   cacheNet,
@@ -21,14 +23,19 @@ import {
   hitRate,
   isBusy,
   limitKinds,
+  spendOf,
+  spendText,
   statusLine,
+  sumTally,
+  tallyUsd,
   totalTally,
   turnsLeft,
+  unpriced,
   windowState,
 } from './ledger'
 import type { Level, Node } from './ledger'
 import { barParts, fmtClock, fmtPct, fmtRate, fmtReset, fmtTokens, fmtUsd, shortModel, windowName, wrapWords } from './format'
-import { PRICES_AS_OF, priceAgeDays, priceFor } from './prices'
+import { PRICES_AS_OF, PRICES_STALE_DAYS, isPriceStale, priceAgeDays, priceFor } from './prices'
 
 export type Els = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button'>
 
@@ -150,12 +157,40 @@ function checkRuns(d: ViewData): { tile: Run; sentence: Run } {
   }
   const level: Level = check.state === 'ok' ? 'ok' : check.state === 'warn' ? 'warn' : 'bad'
   const share = fmtRate(check.share)
+  const missing = unpriced(d.ledger)
   const gap = check.state === 'ok' ? '' : ` · unattributed ${fmtUsd(Math.abs(check.drift))}${check.drift < 0 ? ' over' : ''}`
+  const why = check.state === 'ok' || missing === 0 ? '' : ` · ${plural(missing, 'turn')} unpriced`
 
   return {
     tile: { text: `${GLYPH[level]} ${share} accounted`, tone: MARK[level] },
-    sentence: { text: `${GLYPH[level]} attributed ${fmtUsd(check.attributed)} of ${fmtUsd(check.spent)} (${share})${gap}`, tone: MARK[level] },
+    sentence: { text: `${GLYPH[level]} attributed ${countedUsd(d.ledger)} of ${fmtUsd(check.spent)} (${share})${gap}${why}`, tone: MARK[level] },
   }
+}
+
+// ---------------------------------------------------------------------------
+// Unpriced turns: a total that holds one reads `$1.20+`, and a note says why
+// ---------------------------------------------------------------------------
+
+/** What the ledger attributed, as text: `$1.20`, or `$1.20+` when a turn had no price. */
+function countedUsd(ledger: Ledger): string {
+  return spendText({ usd: attributed(ledger), isFloor: unpriced(ledger) > 0 })
+}
+
+/** The models that have a turn with no price, shortened, at most three. */
+function unpricedModels(ledger: Ledger): string {
+  const names = Object.entries(ledger.models)
+    .filter(([, tally]) => tally.np > 0)
+    .map(([key]) => shortModel(key))
+
+  return names.length > 3 ? `${names.slice(0, 3).join(', ')}, …` : names.join(', ')
+}
+
+/** The line under a view that shows a `+`: what the mark means and which models caused it. Empty when every turn has a price. */
+function unpricedNote(ledger: Ledger, width: number): Block[] {
+  const missing = unpriced(ledger)
+  if (missing === 0) return []
+
+  return paragraph(`▲ + = at least: ${plural(missing, 'turn')} had no price (${unpricedModels(ledger)}), so their dollars are not counted`, width, 'warn')
 }
 
 // ---------------------------------------------------------------------------
@@ -175,21 +210,22 @@ const TILE_NAME: Readonly<Record<string, string>> = { five_hour: '5-HOUR', seven
 
 function spendTile(d: ViewData): TileMaker {
   return () => {
-    const mine = attributed(d.ledger)
     const usd = d.live.usd
+    const counted = countedUsd(d.ledger)
+    const hasTurns = attributed(d.ledger) > 0 || unpriced(d.ledger) > 0
     const value =
       usd === undefined
-        ? mine > 0
-          ? [strong(fmtUsd(mine)), muted(' counted')]
+        ? hasTurns
+          ? [strong(counted), muted(' counted')]
           : [strong('—')]
         : [strong(fmtUsd(usd)), muted(' est.')]
 
-    const hasCount = mine > 0 || usd !== undefined
+    const hasCount = hasTurns || usd !== undefined
 
     return [
       [muted('SPEND')],
       value,
-      hasCount ? [muted(`${fmtUsd(mine)} attributed`)] : [muted('no turns counted yet')],
+      hasCount ? [muted(`${counted} attributed`)] : [muted('no turns counted yet')],
       hasCount ? [checkRuns(d).tile] : [],
       d.ledger.key > 0 ? [muted(`since ${fmtClock(d.ledger.key)}`)] : [],
     ]
@@ -305,10 +341,11 @@ const byCost = (entries: [string, Tally][]): [string, Tally][] =>
 
 const isUnpriced = (tally: Tally): boolean => tally.np > 0 && tally.usd === 0
 
+/** A model's cost: `—` when no turn of it has a price, `$1.20+` when only some have. */
 function costText(tally: Tally): Run {
   if (isUnpriced(tally)) return muted('—')
 
-  return plain(`${tally.np > 0 ? '~' : ''}${fmtUsd(tally.usd)}`)
+  return plain(tallyUsd(tally))
 }
 
 function spendBlocks(d: ViewData, width: number): Block[] {
@@ -336,11 +373,12 @@ function spendBlocks(d: ViewData, width: number): Block[] {
     )
   }
   const agents = Object.values(ledger.agents).filter(agent => agent.t.n > 0)
-  const agentUsd = agents.reduce((sum, agent) => sum + agent.t.usd, ledger.folded.usd)
-  const loops = [`main ${fmtUsd(ledger.main.usd)}`, `${plural(agents.length + ledger.foldedN, 'agent')} ${fmtUsd(agentUsd)}`]
-  if (ledger.system.n > 0) loops.push(`system ${fmtUsd(ledger.system.usd)}`)
+  const agentSum = agents.reduce((sum, agent) => sumTally(sum, agent.t), ledger.folded)
+  const loops = [`main ${tallyUsd(ledger.main)}`, `${plural(agents.length + ledger.foldedN, 'agent')} ${tallyUsd(agentSum)}`]
+  if (ledger.system.n > 0) loops.push(`system ${tallyUsd(ledger.system)}`)
   blocks.push(...paragraph(loops.join(' · '), width))
   if (ledger.base !== null && ledger.base >= 0.005) blocks.push(...paragraph(`before the meter began ${fmtUsd(ledger.base)}`, width))
+  blocks.push(...unpricedNote(ledger, width))
 
   return blocks
 }
@@ -348,10 +386,10 @@ function spendBlocks(d: ViewData, width: number): Block[] {
 function overviewBlocks(d: ViewData, width: number): Block[] {
   const makers = [spendTile(d), contextTile(d), ...limitKinds(d.live).filter(kind => d.live.limits[kind] !== undefined).map(kind => windowTile(d, kind))]
   const sections = [tokenBlocks(d, width), contextBlocks(d, width), spendBlocks(d, width)].filter(section => section.length > 0)
-  const age = priceAgeDays(d.now)
+  const old = isPriceStale(d.now) ? ` (${priceAgeDays(d.now)} days old)` : ''
   const blocks: Block[] = [...tileRows(makers, width)]
   for (const section of sections) blocks.push(SPACE, ...section)
-  blocks.push(SPACE, ...paragraph(`prices as of ${PRICES_AS_OF}${age > 45 ? ` (${age} days old)` : ''} · est. = engine estimate, not a bill`, width))
+  blocks.push(SPACE, ...paragraph(`prices as of ${PRICES_AS_OF}${old} · est. = engine estimate, not a bill`, width))
 
   return blocks
 }
@@ -408,7 +446,7 @@ function modelBlocks(d: ViewData, width: number): Block[] {
     const sharePct = total > 0 ? (tally.usd / total) * 100 : 0
     const shareBar = isTotal ? [] : isUnpriced(tally) ? [muted('unpriced')] : bar(sharePct, barWidth)
     const shareText = isTotal || isUnpriced(tally) ? [] : [muted(fmtPct(sharePct))]
-    const costRun = isTotal ? strong(fmtUsd(tally.usd)) : costText(tally)
+    const costRun = isTotal ? strong(tallyUsd(tally)) : costText(tally)
     const nameRun = isTotal ? strong(key) : plain(shortModel(key))
     if (tier === 'wide') {
       return [[nameRun], [weight(`${tally.n}`)], [weight(fmtTokens(tally.o))], [weight(fmtTokens(tally.r))], [weight(fmtTokens(tally.w))], [weight(fmtTokens(tally.i))], [costRun], shareBar, shareText]
@@ -417,10 +455,7 @@ function modelBlocks(d: ViewData, width: number): Block[] {
 
     return [[nameRun], [costRun], shareText]
   }
-  const sum = models.reduce<Tally>(
-    (acc, [, tally]) => ({ i: acc.i + tally.i, o: acc.o + tally.o, r: acc.r + tally.r, w: acc.w + tally.w, usd: acc.usd + tally.usd, n: acc.n + tally.n, np: acc.np + tally.np }),
-    { i: 0, o: 0, r: 0, w: 0, usd: 0, n: 0, np: 0 },
-  )
+  const sum = models.reduce((acc, [, tally]) => sumTally(acc, tally), ZERO)
   const blocks: Block[] = [...tableHead(cols, width)]
   for (const [key, tally] of models) blocks.push(tableRow(cols, valuesOf(key, tally, false)))
   if (models.length > 1) blocks.push(rule(width), tableRow(cols, valuesOf('Total', sum, true)))
@@ -431,7 +466,8 @@ function modelBlocks(d: ViewData, width: number): Block[] {
   })
   blocks.push(SPACE)
   for (const note of notes) blocks.push(...paragraph(note, width))
-  blocks.push(...paragraph(`prices as of ${PRICES_AS_OF} · cache writes priced as 5-minute · ~ = some turns unpriced`, width))
+  blocks.push(...paragraph(`prices as of ${PRICES_AS_OF} · cache writes priced by lifetime, 5-minute or 1-hour`, width))
+  blocks.push(...unpricedNote(d.ledger, width))
 
   return blocks
 }
@@ -443,6 +479,7 @@ function modelBlocks(d: ViewData, width: number): Block[] {
 export function statusPill(status: string): Run {
   if (isBusy(status)) return { text: '● running', tone: 'accent' }
   if (status === 'idle') return muted('○ idle')
+  if (status === ENDED) return muted('○ ended')
   if (status === 'completed') return { text: '✓ done', tone: 'ok' }
   if (status === 'failed') return { text: '✖ failed', tone: 'bad' }
   if (status === 'killed') return { text: '✖ stopped', tone: 'bad' }
@@ -484,8 +521,8 @@ function agentBlocks(d: ViewData, width: number): Block[] {
   const cols = columns(fixed, nameCol, 0, width)
   const values = (nameRuns: Run[], model: string, sub: Tally, turns: number, status: Run[]): Run[][] =>
     isWide
-      ? [nameRuns, model === '' ? [] : [plain(model)], [plain(fmtUsd(sub.usd))], [plain(`${turns}`)], status]
-      : [nameRuns, [plain(fmtUsd(sub.usd))], status]
+      ? [nameRuns, model === '' ? [] : [plain(model)], [plain(tallyUsd(sub))], [plain(`${turns}`)], status]
+      : [nameRuns, [plain(tallyUsd(sub))], status]
   const tree = buildTree(ledger)
   const blocks: Block[] = [...tableHead(cols, width)]
   blocks.push(tableRow(cols, values([strong('main'), muted(' (this conversation)')], '', tree.sub, ledger.main.n, [])))
@@ -511,6 +548,10 @@ function agentBlocks(d: ViewData, width: number): Block[] {
     blocks.push(tableRow(cols, values([strong('system'), muted(' (unnamed engine loops)')], '', ledger.system, ledger.system.n, [])))
   }
   blocks.push(SPACE, ...paragraph('Cost includes children · ● still adding cost · a row appears when an agent first reports', width))
+  if (Object.values(ledger.agents).some(agent => agent.status === ENDED)) {
+    blocks.push(...paragraph('○ ended = the agent left the list before the meter saw how it ended', width))
+  }
+  blocks.push(...unpricedNote(ledger, width))
 
   return blocks
 }
@@ -547,12 +588,23 @@ function diagBlocks(d: ViewData, width: number): Block[] {
     return note === undefined ? [] : [`${shortModel(model)}: ${note}`]
   })
   const age = priceAgeDays(now)
+  const table = `as of ${PRICES_AS_OF} · ${plural(Math.max(0, age), 'day')} old`
+  const stale = `▲ older than ${PRICES_STALE_DAYS} days: a price may have changed and a newer model may be missing, so check the pricing page`
+  const missing = unpriced(ledger)
+  const all = totalTally(ledger)
+  const hour = all.w1 ?? 0
 
   return [
     heading('Ledger', width),
     ...pairs(
       [
         ['Turns', plain(`${diag.withUsage} with usage · ${diag.noUsage} without${reasons === '' ? '' : ` (${reasons})`}`)],
+        [
+          'Unpriced',
+          missing === 0
+            ? plain('none: every counted turn has a price')
+            : { text: `▲ ${plural(missing, 'turn')} (${unpricedModels(ledger)}): totals marked + leave their dollars out`, tone: 'warn' },
+        ],
         ['Check', checkRuns(d).sentence],
         ['Unnamed loops', plain(`${diag.sysIds.length}${diag.sysIds.length === 0 ? '' : ` · ${diag.sysIds.slice(0, 4).join(', ')}`}`)],
         ['Model ids', plain(diag.models.length === 0 ? 'none yet' : diag.models.join(', '))],
@@ -575,9 +627,12 @@ function diagBlocks(d: ViewData, width: number): Block[] {
     heading('Prices', width),
     ...pairs(
       [
-        ['Table', { text: `as of ${PRICES_AS_OF} · ${plural(Math.max(0, age), 'day')} old`, ...(age > 45 ? { tone: 'warn' as const } : {}) }],
+        ['Table', isPriceStale(now) ? { text: `${table} · ${stale}`, tone: 'warn' } : plain(table)],
         ['Notes', plain(notes.length === 0 ? 'none for the models seen' : notes.join(' · '))],
-        ['Cache writes', plain('priced as 5-minute writes (usage does not split them by lifetime)')],
+        [
+          'Cache writes',
+          plain(`1-hour writes at the 1-hour price, the rest as 5-minute · ${fmtTokens(hour)} of ${fmtTokens(all.w)} written for 1 hour`),
+        ],
       ],
       width,
     ),
@@ -692,8 +747,8 @@ export const paneLines = (d: ViewData, bodyColumns: number): string[] => {
 /** The text `/meter status` answers: the status entry, the token counts, and the check. */
 export function summaryText(d: ViewData): string {
   const all = totalTally(d.ledger)
-  const mine = attributed(d.ledger)
-  const first = statusLine(d.live, d.live.usd ?? (mine > 0 ? mine : undefined), d.now) ?? 'No reading yet.'
+  const spend = spendOf(d.ledger, d.live)
+  const first = statusLine(d.live, spend?.usd, d.now, spend?.isFloor === true) ?? 'No reading yet.'
   const hit = hitRate(all.i, all.r, all.w)
   const tokens = `tokens: ${fmtTokens(all.i)} uncached · ${fmtTokens(all.o)} output · ${fmtTokens(all.r)} cache read · ${fmtTokens(all.w)} cache write${hit === undefined ? '' : ` · ${fmtRate(hit)} hit`}`
 
@@ -716,8 +771,7 @@ export function bandModel(d: ViewData, width: number): BandModel | undefined {
   const { live, now } = d
   const pct = live.ctx.percent
   const kinds = limitKinds(live).filter(kind => live.limits[kind] !== undefined)
-  const mine = attributed(d.ledger)
-  const spend = live.usd ?? (mine > 0 ? mine : undefined)
+  const spend = spendOf(d.ledger, live)
   if (pct === undefined && kinds.length === 0 && spend === undefined) return undefined
   const build = (hasBars: boolean, hasEta: boolean, hasName: boolean): Run[][] => {
     const groups: Run[][] = [[{ text: '◆', tone: 'accent' }, ...(hasName ? [strong(' Usage')] : [])]]
@@ -742,7 +796,7 @@ export function bandModel(d: ViewData, width: number): BandModel | undefined {
         ...(hasEta && state.isFilling ? [{ text: ` ${state.pace}`, tone: 'warn' as const }] : []),
       ])
     }
-    if (spend !== undefined) groups.push([strong(fmtUsd(spend)), muted(' est.')])
+    if (spend !== undefined) groups.push([strong(spendText(spend)), muted(' est.')])
 
     return groups
   }

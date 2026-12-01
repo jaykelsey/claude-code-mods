@@ -21,8 +21,23 @@ export function clip(value: unknown, max = 120): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1)).trimEnd()}…`
 }
 
+// The letters and digits of a text, in any script, lower-cased and single-spaced: what two wordings of
+// one item share. Punctuation and symbols go; marks stay, since many scripts spell words with them.
+// Empty for a text with no letter or digit.
 export function norm(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()
+}
+
+// What an item is known by when it is stored or matched: its normal form, or the text itself when that
+// is empty (only symbols or emoji), so two such items are never taken for one.
+export function keyOf(value: string): string {
+  return norm(value) || value.replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+// The same item said twice, exactly. An empty text is the same as nothing.
+export function same(a: string, b: string): boolean {
+  const x = keyOf(a)
+  return x !== '' && x === keyOf(b)
 }
 
 function words(value: string): Set<string> {
@@ -163,10 +178,23 @@ export function agentIdOf(value: unknown): string | null {
   return findId(value, AGENT_ID_KEYS)
 }
 
+const SESSION_REF = /local_[0-9a-f][0-9a-f-]{7,}/i
+
+// The first match in a value's own strings, a few levels deep. It reads strings only, so a result
+// that holds itself, or a value JSON cannot write, is read like any other.
+function findText(value: unknown, pattern: RegExp, depth = 0): string | null {
+  if (typeof value === 'string') return pattern.exec(value)?.[0] ?? null
+  if (!value || typeof value !== 'object' || depth > 4) return null
+  for (const v of Object.values(value)) {
+    const found = findText(v, pattern, depth + 1)
+    if (found) return found
+  }
+  return null
+}
+
 // The desktop session id (local_...) a start_session or hand_off_to_session result names.
 export function sessionRefOf(value: unknown): string | null {
-  const text = typeof value === 'string' ? value : JSON.stringify(value ?? '')
-  return /local_[0-9a-f][0-9a-f-]{7,}/i.exec(text)?.[0] ?? null
+  return findText(value, SESSION_REF)
 }
 
 // What the person typed: engine blocks, quoted replies and command echoes removed. A local command that

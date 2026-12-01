@@ -10,14 +10,20 @@ export type { Scene }
 export const SCENES: readonly Scene[] = [
   'idle',
   'relax',
+  'sleep',
   'done',
+  'oops',
   'working',
+  'backpack',
   'read',
   'terminal',
   'write',
   'web',
   'waiting',
   'delegate',
+  'cheer',
+  'facepalm',
+  'commit',
 ]
 
 export const GRID_W = 40
@@ -111,6 +117,11 @@ const KEYFRAMES: Readonly<Record<string, string>> = {
   send: '0%{transform:translate(0,0);opacity:0}10%{opacity:1}80%{opacity:1}100%{transform:translate(-14px,0);opacity:0}',
   tap: '0%{transform:translate(0,0)}50%{transform:translate(0,-1px)}',
   dance: '0%{transform:translate(0,0)}25%{transform:translate(-1px,-2px)}50%{transform:translate(0,0)}75%{transform:translate(1px,-2px)}',
+  zzz: '0%{transform:translate(0,0);opacity:0}15%{opacity:1}75%{opacity:1}100%{transform:translate(-5px,-7px);opacity:0}',
+  pop: '0%{transform:scale(0)}12%{transform:scale(1.2)}24%{transform:scale(1)}',
+  shake: '0%{transform:translate(0,0)}10%{transform:translate(-1px,0)}20%{transform:translate(1px,0)}30%{transform:translate(-1px,0)}40%{transform:translate(0,0)}',
+  drip: '0%{transform:translate(0,0);opacity:1}100%{transform:translate(0,5px);opacity:0}',
+  dizzy: '0%{transform:translate(-4px,0)}25%{transform:translate(0,-1px)}50%{transform:translate(4px,0)}75%{transform:translate(0,1px)}',
 }
 
 const STYLE =

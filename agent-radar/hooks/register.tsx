@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, AgentSpawnInput, EngineInterface, FsEntry, Register, RenderElement } from 'claude-code'
+import type { AgentInfo, AgentSpawnInput, EngineInterface, FsEntry, Register, RenderElement, Timer } from 'claude-code'
 
 import {
   ACTIVITY_WORDS,
@@ -71,6 +71,7 @@ const FRAME_TICK_MS = 250
 const OFFICE_MAX_COLUMNS = 224
 const DEFAULT_WINDOW = 200_000
 const VIEW_KEY = 'view'
+const ROUTER_KEY = 'router'
 const LAYOUTS: readonly ViewPrefs['layout'][] = ['both', 'office', 'cards']
 const FINISHED_SHOWN = 6
 const MAX_ROWS = 40
@@ -119,8 +120,10 @@ const GONE_AFTER_MS = 20_000
 const ELAPSED_STEP_MS = 5000
 /** The other sessions are drawn again at most this often, unless one comes, goes, starts or stops work, or waits on you. */
 const PEERS_REDRAW_MS = 4000
-/** A file older than this is never read. A mod cannot delete one, so an old file stays on disk, unread. */
+/** A file older than this is never read, and the next session that lists the folder deletes it: a crashed session's last file does not stay. */
 const LIVE_MAX_AGE_MS = 24 * 60 * 60_000
+/** A heartbeat this far ahead of the reader's clock is taken as written; one further ahead counts as written now. */
+const BEAT_SKEW_MS = 2000
 const LIVE_MAX_BYTES = 64 * 1024
 const LIVE_AGENTS = 24
 /** Finished agents the file keeps, newest first: more than the office draws (`FINISHED_SHOWN`), so a reader
@@ -315,6 +318,29 @@ export function callDetail(call: CallLike): string {
       return ''
     }
   }
+}
+
+/** Whether a Bash call's short argument is its own description: the model's words for it, not its command line. */
+export const isSaidCall = (call: CallLike): boolean => call.tool === 'Bash' && oneLine(str(call.description)) !== ''
+
+const SUDO = /^sudo\s+(?:-[ugCDhpRrTtU]\s+\S+\s+|-\S+\s+)*/
+const ASSIGNMENT = /^[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'$`()])*(?:\s+|$)/
+const PROGRAM = /^[\w.+-]+$/
+
+/**
+ * The program a shell command runs, by name alone: its first word after any `cd <folder> &&`,
+ * `NAME=value` assignments and `sudo`, less its folder. Nothing else of the command: its arguments
+ * can hold a token or a password. '' when that word is no plain name.
+ */
+export function programOf(command: string): string {
+  let rest = withoutCd(oneLine(command))
+  let lead = SUDO.exec(rest) ?? ASSIGNMENT.exec(rest)
+  while (lead !== null) {
+    rest = rest.slice(lead[0].length)
+    lead = SUDO.exec(rest) ?? ASSIGNMENT.exec(rest)
+  }
+  const name = base(rest.split(' ')[0] ?? '')
+  return PROGRAM.test(name) ? clip(name, LIVE_TEXT) : ''
 }
 
 const isEnded = (status: AgentStatus): boolean =>
@@ -557,18 +583,20 @@ export function tierOf(model: string | undefined): ModelTier | undefined {
   return MODEL_TIERS.find(tier => lower.includes(tier))
 }
 
-// The router sends agents to Sonnet or Opus only. Haiku sits below the
-// floor and Fable (any family outside MODEL_TIERS) above the list: neither is picked, inherited
-// from the session or kept from the call. Haiku stays in MODEL_TIERS so old run records still read.
+// The router itself picks Sonnet or Opus only. Haiku sits below the floor and Fable above the list:
+// neither is picked, nor passed down from the session. A model the call names is the caller's choice:
+// it stays, whatever it is. Haiku stays in MODEL_TIERS so old run records still read.
 const MIN_TIER: ModelTier = 'sonnet'
 const atFloor = (tier: ModelTier): ModelTier => (tierRank(tier) < tierRank(MIN_TIER) ? MIN_TIER : tier)
+/** Families above the list. Any other family the router does not know has no place on it: it is left alone. */
+const ABOVE_FAMILIES: readonly string[] = ['fable']
+const isAbove = (model: string | undefined): boolean => ABOVE_FAMILIES.some(family => (model ?? '').toLowerCase().includes(family))
+/** A session's model the router's own pick never takes over: below the floor, or off the list. */
 const isBlockedModel = (model: string | undefined): boolean => {
   if (model === undefined) return false
   const tier = tierOf(model)
   return tier === undefined || tierRank(tier) < tierRank(MIN_TIER)
 }
-/** The allowed tier nearest a blocked model: the floor for one below it, Opus for one above (Fable). */
-const nearestAllowed = (model: string): ModelTier => (tierOf(model) === undefined ? 'opus' : MIN_TIER)
 
 const tierRank = (tier: ModelTier): number => MODEL_TIERS.indexOf(tier)
 const effortRank = (level: string | undefined): number => EFFORT_LEVELS.findIndex(one => one === level)
@@ -756,18 +784,17 @@ function raiseRole(
   input: SpawnFacts,
   config: RouterSettings,
   parentEffort: string | undefined,
-  isCallBlocked: boolean,
 ): Route | undefined {
   const tag = readDifficultyTag(input)
   if (tag === undefined || tag.kind !== 'hard') return undefined
   const level = tag.effort === 'xhigh' ? 'deep' : 'hard'
-  const callModel = isCallBlocked ? undefined : input.model
+  const callModel = input.model
   const isCapped = config.ceiling === 'session'
   const parentTier = tierOf(input.parentModel)
-  // Under the session cap, a session below Opus raises no model: the role keeps its own.
-  const isModelCapped = isCapped && parentTier !== undefined && tierRank(parentTier) < tierRank(tag.tier)
-  const swap = isCallBlocked && input.model !== undefined ? nearestAllowed(input.model) : undefined
-  const tier = callModel !== undefined ? tierOf(callModel) : isModelCapped ? swap : tag.tier
+  // Under the session cap, a session below Opus raises no model: the role keeps its own. Nor does a
+  // session on a family the router cannot place: a raise could pass it.
+  const isModelCapped = isCapped && (parentTier === undefined ? !isAbove(input.parentModel) : tierRank(parentTier) < tierRank(tag.tier))
+  const tier = callModel !== undefined ? tierOf(callModel) : isModelCapped ? undefined : tag.tier
   const model = callModel !== undefined || tier === undefined ? undefined : tier === parentTier ? input.parentModel : tier
   let effort = tag.effort
   const cap = effortRank(parentEffort)
@@ -777,7 +804,6 @@ function raiseRole(
   const notes = [
     `${input.provider.plugin} role, tagged ${level}: ${tag.tier}`,
     ...(isLimited ? ['capped to the session'] : []),
-    ...(isCallBlocked ? [`${input.model} not allowed`] : []),
     ...(callModel === undefined ? [] : ['model set by the call']),
     ...(isEffortNamed ? ['effort set by the call'] : []),
   ]
@@ -796,10 +822,10 @@ function raiseRole(
  * The router's pick for one spawn, or undefined when it is off.
  * It leaves a fork, a teammate and any agent a plugin or the person defined alone, except a
  * delegate role tagged hard or deep, which it raises (see `raiseRole`).
- * A model the call names stays. `ceiling: 'session'` holds the pick to the session's own
- * model and effort. Only Haiku, Sonnet and Opus are allowed: a call that names another family
- * (Fable) gets the router's pick, a custom agent gets Opus, and a session on another family
- * never passes its model down.
+ * A model the call names stays, whatever it is: the router picks a model only for a call that names
+ * none, and then Sonnet or Opus only. `ceiling: 'session'` holds the pick to the session's own model
+ * and effort (the floor apart: a session on Haiku still sends Sonnet); under it a session on a family
+ * the router cannot place gets no model pick. A session on Haiku or Fable never passes its model down.
  */
 export function chooseRoute(
   input: SpawnFacts,
@@ -811,22 +837,11 @@ export function chooseRoute(
   if (config.mode === 'off') return undefined
   if (input.fork) return kept('a fork inherits its parent')
   if (input.isTeammate === true) return kept('a teammate keeps its own setup')
-  const isCallBlocked = isBlockedModel(input.model)
-  const raised = RAISED_PLUGINS.has(input.provider.plugin) ? raiseRole(input, config, parentEffort, isCallBlocked) : undefined
+  const raised = RAISED_PLUGINS.has(input.provider.plugin) ? raiseRole(input, config, parentEffort) : undefined
   if (raised !== undefined) return raised
-  if (input.provider.plugin !== 'engine') {
-    if (!isCallBlocked || input.model === undefined) return kept('custom agent, kept as defined')
-    const swap = nearestAllowed(input.model)
-    return {
-      kind: 'kept',
-      model: swap,
-      tier: swap,
-      why: `custom agent, kept as defined · ${input.model} not allowed: ${swap}`,
-      isApplied: config.mode === 'auto',
-    }
-  }
-  // A blocked model the call names counts as no model named: the router picks.
-  const callModel = isCallBlocked ? undefined : input.model
+  if (input.provider.plugin !== 'engine') return kept('custom agent, kept as defined')
+  // A model the call names stays as named, known to the router or not: it picks only where none is named.
+  const callModel = input.model
 
   const raw = classifyTask(input)
   const isLearning = config.learn !== false
@@ -837,9 +852,13 @@ export function chooseRoute(
   const start = { ...learned.verdict, tier: atFloor(learned.verdict.tier) }
   const isCapped = config.ceiling === 'session'
   const parentTier = tierOf(input.parentModel)
-  // Learn down too: a cheaper tier that holds, or a few runs that try it. Not when the call names
-  // a model, not after a lesson raised the kind.
-  const move = isLearning && !isLearned && callModel === undefined ? downMove(start, history, config, input.seed) : undefined
+  // Under the session cap, a session on a family the router cannot place gets no model pick: any
+  // pick could pass it. The agent's own model stands, as when the call names one.
+  const isUnplaced = isCapped && parentTier === undefined && !isAbove(input.parentModel)
+  const isModelKept = callModel !== undefined || isUnplaced
+  // Learn down too: a cheaper tier that holds, or a few runs that try it. Not when the model is
+  // not the router's to pick, not after a lesson raised the kind.
+  const move = isLearning && !isLearned && !isModelKept ? downMove(start, history, input.seed) : undefined
   const verdict = move === undefined ? start : { ...start, tier: move.tier, effort: move.effort }
 
   let tier = verdict.tier
@@ -856,14 +875,14 @@ export function chooseRoute(
   // for an agent type whose own default is another model. A parent outside the allowed
   // families (Fable) gets the alias, so the agent never inherits it.
   const model =
-    callModel !== undefined
+    isModelKept
       ? undefined
       : parentTier === undefined
         ? tier
         : tier === parentTier
           ? input.parentModel
           : tier
-  const isParentBlocked = callModel === undefined && isBlockedModel(input.parentModel)
+  const isParentBlocked = !isModelKept && isBlockedModel(input.parentModel)
 
   const isEffortNamed = input.callEffort !== undefined
   const notes = [
@@ -872,8 +891,8 @@ export function chooseRoute(
     ...(move?.isProven === true ? [`learned: ${move.tier} holds`] : []),
     ...(move?.isExplore === true ? [`trying ${move.tier}`] : []),
     ...(isLimited ? ['capped to the session'] : []),
-    ...(isCallBlocked ? [`${input.model} not allowed`] : []),
     ...(isParentBlocked ? [`session's ${input.parentModel} not passed down`] : []),
+    ...(isUnplaced && callModel === undefined ? [`session's ${input.parentModel} unknown: model left alone`] : []),
     ...(callModel === undefined ? [] : ['model set by the call']),
     ...(isEffortNamed ? ['effort set by the call'] : []),
   ]
@@ -924,22 +943,19 @@ const BUDGET_MIN_RUNS = 5
 const PROVE_MIN_RUNS = 20
 /** The lower bound (90% confidence) of the cheaper tier's success rate that proves it holds: 20 clean runs of 20 give 0.88. */
 const PROVE_RATE = 0.85
-/** How often a run tries a cheaper tier, with no target set; the target moves it within the bounds. */
+/** How often a run tries a cheaper tier. */
 const EXPLORE_RATE = 0.1
-const EXPLORE_MIN = 0.05
-const EXPLORE_MAX = 0.3
-/** The recent routed runs the light-model share is read from. */
+/** The recent routed runs that count as the baseline before any try. */
 const SHARE_WINDOW = 50
 /** The kinds that may try a cheaper tier. Careful and hard work only moves down once proven. */
 const EXPLORE_KINDS: ReadonlySet<string> = new Set(['lookup', 'routine'])
 /** Routed runs on record before any run tries a cheaper tier. */
 const EXPLORE_AFTER_RUNS = 10
 
-/** What past outcomes say, read once per spawn: success per kind and tier, budgets, the light-model share. */
+/** What past outcomes say, read once per spawn: success per kind and tier, budgets, how many runs were routed. */
 export type RouteHistory = {
   tiers: Readonly<Record<string, { runs: number; ok: number }>>
   budgets: Partial<Record<Exclude<RouteKind, 'kept'>, number>>
-  haikuShare: number
   routedRuns: number
 }
 
@@ -966,8 +982,7 @@ export function historyFrom(list: readonly Outcome[]): RouteHistory {
     budgets[kind] = sorted[Math.floor(sorted.length / 2)] ?? DEFAULT_BUDGETS[kind]
   }
   const recent = list.filter(one => one.tier !== undefined).slice(-SHARE_WINDOW)
-  const haikuShare = recent.length === 0 ? 0 : recent.filter(one => one.tier === 'haiku').length / recent.length
-  return { tiers, budgets, haikuShare, routedRuns: recent.length }
+  return { tiers, budgets, routedRuns: recent.length }
 }
 
 /** The lower bound of a success rate's 90% Wilson interval: what the rate is at least, given the runs. */
@@ -996,13 +1011,6 @@ export function seedFraction(seed: string): number {
   return (hash >>> 0) / 4294967296
 }
 
-/** How often runs try a cheaper tier: more while the light-model share is under the target. */
-export function exploreRate(config: RouterSettings, history: RouteHistory | undefined): number {
-  if (config.target === undefined) return EXPLORE_RATE
-  const share = history?.haikuShare ?? 0
-  return Math.min(EXPLORE_MAX, Math.max(EXPLORE_MIN, config.target - share + EXPLORE_MIN))
-}
-
 /**
  * One tier down, when the cheaper tier holds (proven by past runs) or this run is one of the few
  * that try it. The effort goes up one level as it moves down, so the run keeps its budget's reach.
@@ -1010,7 +1018,6 @@ export function exploreRate(config: RouterSettings, history: RouteHistory | unde
 export function downMove(
   verdict: Verdict,
   history: RouteHistory | undefined,
-  config: RouterSettings,
   seed: string | undefined,
 ): { tier: ModelTier; effort: RouteEffort; isProven: boolean; isExplore: boolean } | undefined {
   const below = MODEL_TIERS[tierRank(verdict.tier) - 1]
@@ -1022,7 +1029,7 @@ export function downMove(
   }
   // Tries start once there is a baseline: some routed runs on record.
   if (!EXPLORE_KINDS.has(verdict.kind) || seed === undefined || (history?.routedRuns ?? 0) < EXPLORE_AFTER_RUNS) return undefined
-  return seedFraction(seed) < exploreRate(config, history) ? { tier: below, effort, isProven: false, isExplore: true } : undefined
+  return seedFraction(seed) < EXPLORE_RATE ? { tier: below, effort, isProven: false, isExplore: true } : undefined
 }
 
 /** A kind's budget: the median of its own clean runs once there are enough, else the default. */
@@ -1106,10 +1113,13 @@ export function addPending(book: RouteBook, entry: PendingRoute): RouteBook {
   return { ...book, pending: [...book.pending, entry].slice(-MAX_ROUTES) }
 }
 
-/** The spawn answered: the id owns the pick, whether or not a first step took it already. */
+/**
+ * The spawn answered: the id owns its own pick, the one its call was given. A first step may have
+ * claimed another by type and description (two spawns at once with one description): this one wins.
+ */
 export function settleRoute(book: RouteBook, toolUseId: string, agentId: string, route: Route): RouteBook {
   const pending = book.pending.filter(one => one.toolUseId !== toolUseId)
-  return { pending, byAgent: trimRoutes({ ...book.byAgent, [agentId]: book.byAgent[agentId] ?? route }) }
+  return { pending, byAgent: trimRoutes({ ...book.byAgent, [agentId]: route }) }
 }
 
 /** The spawn was refused, or started nothing: its pick is dropped. */
@@ -1121,7 +1131,9 @@ export function dropPending(book: RouteBook, toolUseId: string): RouteBook {
 
 /**
  * A step came before the spawn answered. The agent is matched to a pending pick by its type
- * and description, which the radar never rewrites. It hands back the same book when none fits.
+ * and description, which the radar never rewrites: a step does not know its spawn's call, so
+ * two spawns alike may cross here until each answer settles its own. It hands back the same
+ * book when none fits.
  */
 export function claimRoute(book: RouteBook, agentId: string, type: string, description: string): RouteBook {
   if (book.byAgent[agentId] !== undefined) return book
@@ -1137,12 +1149,11 @@ export function claimRoute(book: RouteBook, agentId: string, type: string, descr
 /** The words of the settings, for a line of text. */
 export function routingWords(config: RouterSettings): string {
   if (config.mode === 'off') return 'mode off'
-  const target = config.target === undefined ? '' : `, haiku target ${Math.round(config.target * 100)}% (unused: haiku is off)`
-  return `mode ${config.mode}, ceiling ${config.ceiling}, models sonnet and opus only${config.learn === false ? ', learning off' : ''}${target}`
+  return `mode ${config.mode}, ceiling ${config.ceiling}, models sonnet and opus only${config.learn === false ? ', learning off' : ''}`
 }
 
 const USAGE =
-  'Usage: /radar (open the pane) · /radar status · /radar stats · /radar mode auto|suggest|off · /radar ceiling raise|session · /radar learn on|off|reset · /radar target haiku <n>%|off · /radar view both|office|cards · /radar labels on|off · /radar motion on|off · /radar details on|off · /radar sessions [on|off|all|recent] · /radar idle <hours> · /radar floors <n> · /radar expand <n|name|all> · /radar collapse [n|name|all] · /radar name [label]'
+  'Usage: /radar (open the pane) · /radar status · /radar stats · /radar mode auto|suggest|off · /radar ceiling raise|session · /radar learn on|off|reset · /radar view both|office|cards · /radar labels on|off · /radar motion on|off · /radar details on|off · /radar sessions [on|off|all|recent] · /radar idle <hours> · /radar floors <n> · /radar expand <n|name|all> · /radar collapse [n|name|all] · /radar name [label]'
 
 export type RadarCommand =
   | { kind: 'open' }
@@ -1206,11 +1217,6 @@ export function parseRadarArgs(args: string): RadarCommand {
     const mode = MODES.find(one => one === value)
     if (mode !== undefined) return { kind: 'set', change: { mode } }
   }
-  if (key === 'target' && rest.length === 0 && value === 'off') return { kind: 'set', change: { target: undefined } }
-  if (key === 'target' && value === 'haiku' && rest.length === 1) {
-    const percent = /^(\d{1,2}|100)%?$/.exec(rest[0] ?? '')
-    if (percent !== null) return { kind: 'set', change: { target: Number(percent[1]) / 100 } }
-  }
   if (rest.length === 0 && key === 'ceiling') {
     const ceiling = CEILINGS.find(one => one === value)
     if (ceiling !== undefined) return { kind: 'set', change: { ceiling } }
@@ -1221,9 +1227,16 @@ export function parseRadarArgs(args: string): RadarCommand {
 /** The settings with a change applied; the same object when nothing changes. */
 export function withPrefs(current: RouterSettings, change: Partial<RouterSettings>): RouterSettings {
   const next = { ...current, ...change }
-  return next.mode === current.mode && next.ceiling === current.ceiling && next.learn === current.learn && next.target === current.target
-    ? current
-    : next
+  return next.mode === current.mode && next.ceiling === current.ceiling && next.learn === current.learn ? current : next
+}
+
+/** The router's mode and ceiling read back from the store; undefined for anything malformed. */
+export function asRouter(value: unknown): Pick<RouterSettings, 'mode' | 'ceiling'> | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const one = value as Record<string, unknown>
+  const mode = MODES.find(each => each === one.mode)
+  const ceiling = CEILINGS.find(each => each === one.ceiling)
+  return mode === undefined || ceiling === undefined ? undefined : { mode, ceiling }
 }
 
 /** The view switches with a change applied; the same object when nothing changes. */
@@ -1612,9 +1625,7 @@ export function describeLessons(list: readonly Outcome[]): string {
         `${byTier.length === 0 ? '' : ` · ${byTier.join(', ')}`} · budget ${formatTokens(budgetFor(kind, history))}`,
     ]
   })
-  if (lines.length === 0) return 'No routed runs recorded yet.'
-  const share = history.routedRuns === 0 ? '' : `\nOn haiku: ${Math.round(history.haikuShare * 100)}% of the last ${history.routedRuns} routed runs.`
-  return lines.join('\n') + share
+  return lines.length === 0 ? 'No routed runs recorded yet.' : lines.join('\n')
 }
 
 /** The kinds a lesson raises now, for the pane. */

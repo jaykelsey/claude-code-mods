@@ -42,9 +42,9 @@ export function buildSyncPrompt(s: AtlasState | undefined): string {
 
 // What the Haiku summary reads: the goal you set or the current automatic one, your first request,
 // chapter titles, recent requests with how each ended, tasks in flight and open questions. No file
-// contents and no full replies.
+// contents and no full replies. A goal you accepted from a summary is named as that, not as set by you.
 export function buildDigest(s: AtlasState, maxRequests = 10): string {
-  const lines = [`Goal set by the developer: ${s.goal ? s.goal.text : 'none'}`]
+  const lines = [s.goal?.accepted ? `Goal the developer accepted from a suggestion: ${s.goal.text}` : `Goal set by the developer: ${s.goal ? s.goal.text : 'none'}`]
   if (!s.goal && s.suggested?.goal) lines.push(`Current automatic goal: ${s.suggested.goal}`)
   if (s.firstAsk) lines.push(`First request of the session: ${clip(s.firstAsk, 240)}`)
   if (s.chapters.length) lines.push(`Chapters: ${s.chapters.slice(-5).map(c => c.title).join(' > ')}`)
@@ -180,7 +180,8 @@ export function parseDesktopSessions(result: unknown): DesktopSession[] {
 }
 
 // The Sessions list: this session first, then Atlas's records from the same folder and the desktop
-// app's sessions in that folder (or with no folder given), newest first.
+// app's sessions in that folder, newest first. A desktop session that names no folder is not known to
+// be in this one, so it shows only when it is a session Atlas has a record of here.
 export function mergeSessions(
   current: SessionSummary | null,
   records: readonly SessionSummary[],
@@ -188,7 +189,7 @@ export function mergeSessions(
   root: string,
   max = 8,
 ): AtlasSessionRow[] {
-  const inFolder = (folder: string | null) => !folder || posix(folder) === root || posix(folder).startsWith(`${root}/`)
+  const inFolder = (folder: string | null) => folder !== null && (posix(folder) === root || posix(folder).startsWith(`${root}/`))
   const used = new Set<string>()
   const tracked = (r: SessionSummary, isCurrent: boolean, d?: DesktopSession): AtlasSessionRow => ({
     id: r.id,

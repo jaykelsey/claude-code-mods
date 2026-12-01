@@ -5,7 +5,10 @@ import type { AgentInfo, On, RenderElement } from 'claude-code'
 import {
   ASK_DELAY_MS,
   READY_MS,
+  SKEW_MS,
+  STALE_MS,
   START,
+  SWEEP_MAX,
   bandWords,
   clean,
   emptyCounts,
@@ -16,6 +19,7 @@ import {
   parseFile,
   phaseMoves,
   span,
+  staleNames,
   statusOf,
   timeWords,
   toolLabel,
@@ -35,31 +39,71 @@ const OWN = `${LIVE}/s1.json`
 const T0 = 1_800_000_000_000
 
 const PANE = { title: 'Sessions', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} } as const
-const BAND = { hasSurvey: false, isWorking: false, maxRows: 6, bodyColumns: 80, scroll: { offset: 0, bodyRows: 5 }, view: {} } as const
+const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 6, bodyColumns: 80, scroll: { offset: 0, bodyRows: 5 }, view: {} } as const
 
 type World = {
   clock: MockClock
-  disk: Map<string, { text: string; mtimeMs: number }>
+  /** The session's id, as the engine answers it: a /clear or a resume moves it. */
+  id: string
+  /** The disk. A name is a regular file unless `kind` says otherwise; a symbolic link lists as `other` with `isLink`. */
+  disk: Map<string, { text: string; mtimeMs: number; kind?: 'dir' | 'other'; isLink?: true }>
+  /** Every path removed, in order. */
+  removed: string[]
+  /** Paths another session removes first: they are listed, and their removal rejects. */
+  lost: Set<string>
   toasts: string[]
   opened: string[]
+  /** The tools that ran: a call the permission check refused is not here. */
   calls: { tool: string; input: Record<string, unknown> }[]
+  /** Every tool the permission check was asked about, in order. */
+  checks: string[]
   listed: AgentInfo[]
+  /** How many times the agents were listed: Pulse lists them once a tick. */
+  ticks: number
   store: Map<string, unknown>
   /** What the engine's permission check answers, by tool. */
   verdicts: Record<string, 'allow' | 'ask' | 'deny'>
-  /** Runs inside a tool's run, where a permission prompt or a question would wait. */
+  /** Runs where a call waits on the person: at the permission prompt of a tool the check asks about, else inside the tool's run (a question). */
   during?: (tool: string) => Promise<void>
+  /** How many times `during` ran, so a test that expects inside it knows it did. */
+  waits: number
 }
 
-/** `$` is the test's own: the engine's permission check is raised from it, as a session raises it inside a call. */
-function engine(on: On, $: Engine): World {
-  const world: World = { clock: mock.clock(on), disk: new Map(), toasts: [], opened: [], calls: [], listed: [], store: new Map(), verdicts: {} }
-  on('session.id', () => ({ value: 's1' }))
+/**
+ * The engine beneath Pulse. A call's permission check is the kit's own to raise (it raises
+ * `tool.check`, then `classic.PermissionRequest` for an ask), so the hooks here only answer.
+ */
+function engine(on: On, _$: Engine, now = 0): World {
+  const world: World = {
+    clock: mock.clock(on, { now }),
+    id: 's1',
+    disk: new Map(),
+    removed: [],
+    lost: new Set(),
+    toasts: [],
+    opened: [],
+    calls: [],
+    checks: [],
+    listed: [],
+    ticks: 0,
+    store: new Map(),
+    verdicts: {},
+    waits: 0,
+  }
+  const wait = async (tool: string): Promise<void> => {
+    if (world.during === undefined) return
+    world.waits += 1
+    await world.during(tool)
+  }
+  on('session.id', () => ({ value: world.id }))
   on('session.root', () => ({ value: '/work/web-app' }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('env.get', (_$, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
-  on('agent.list', () => ({ value: world.listed }))
+  on('agent.list', () => {
+    world.ticks += 1
+    return { value: world.listed }
+  })
   on('store.get', (_$, e) => ({ value: world.store.get(e.key) }))
   on('store.set', (_$, e) => {
     world.store.set(e.key, e.value)
@@ -79,8 +123,21 @@ function engine(on: On, $: Engine): World {
     return {
       value: [...world.disk]
         .filter(([path]) => path.startsWith(prefix))
-        .map(([path, file]) => ({ name: path.slice(prefix.length), kind: 'file' as const, size: file.text.length, mtimeMs: file.mtimeMs, isLink: false })),
+        .map(([path, file]) => {
+          // As the host lists: size and time are a regular file's own, 0 for every other kind.
+          const isFile = file.kind === undefined
+          return { name: path.slice(prefix.length), kind: file.kind ?? ('file' as const), size: isFile ? file.text.length : 0, mtimeMs: isFile ? file.mtimeMs : 0, isLink: file.isLink === true }
+        }),
     }
+  })
+  on('fs.remove', (_$, e) => {
+    const isLost = world.lost.delete(e.path)
+    if (isLost) world.disk.delete(e.path)
+    // As the host: a name that is not there (any more) rejects.
+    if (!world.disk.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
+    world.disk.delete(e.path)
+    world.removed.push(e.path)
+    return { value: undefined }
   })
   on('ui.toast', (_$, e) => {
     world.toasts.push(e.text)
@@ -91,14 +148,19 @@ function engine(on: On, $: Engine): World {
     return { value: { isPlaced: true } }
   })
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
-  on('tool.check', (_$, e) => ({ decision: world.verdicts[e.tool] ?? 'allow' }))
+  on('tool.check', (_$, e) => {
+    world.checks.push(e.tool)
+    return { decision: world.verdicts[e.tool] ?? 'allow' }
+  })
+  // The person at a permission prompt: the wait, then a yes. With no answer here an ask refuses the call.
+  on('classic.PermissionRequest', async (_$, e) => {
+    await wait(e.tool_name)
+    return { decision: { behavior: 'allow' } }
+  })
   on('tool.call', async (_$, e) => {
-    const { tool, tool_use_id: id, ...input } = e as unknown as Record<string, unknown> & { tool: string; tool_use_id?: string }
+    const { tool, tool_use_id: _id, ...input } = e as unknown as Record<string, unknown> & { tool: string; tool_use_id?: string }
     world.calls.push({ tool, input })
-    // The engine asks its permission question inside the call, as a session does.
-    const check = await $.tool.check({ tool, input, tool_use_id: id } as never)
-    if (check.decision === 'deny') return { deny: check.reason ?? 'denied' }
-    await world.during?.(tool)
+    if (world.verdicts[tool] !== 'ask') await wait(tool)
     return { result: 'ok' }
   })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
@@ -114,10 +176,18 @@ function engine(on: On, $: Engine): World {
   return world
 }
 
-/** What this session's own file says now. */
-function own(world: World): LiveFile | undefined {
-  const file = world.disk.get(OWN)
-  return file === undefined ? undefined : parseFile(file.text)
+/** What a session's file says now; this session's own unless another id is named. */
+function live(world: World, id = 's1'): LiveFile | undefined {
+  const file = world.disk.get(`${LIVE}/${id}.json`)
+  return file === undefined ? undefined : parseFile(file.text, world.clock.now())
+}
+
+const own = (world: World): LiveFile | undefined => live(world)
+
+/** The names in the live folder now, sorted. */
+function names(world: World): string[] {
+  const prefix = `${LIVE}/`
+  return [...world.disk.keys()].filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)).sort()
 }
 
 /** Another session's file, beaten `ago` ms before now. */
@@ -128,8 +198,10 @@ function peer(world: World, fields: Partial<LiveFile> & Pick<LiveFile, 'id' | 's
 }
 
 const begin = { cwd: '/work/web-app', surface: null, isInteractive: true } as const
-const complete = (reason: 'answer' | 'aborted' | 'error') =>
-  ({ answer: '', durationMs: 1000, isAborted: reason === 'aborted', turnId: 't1', reason }) as never
+const complete = (reason: 'answer' | 'aborted' | 'error', turnId = 't1', agentId?: string) =>
+  ({ answer: '', durationMs: 1000, isAborted: reason === 'aborted', turnId, reason, ...(agentId === undefined ? {} : { agentId }) }) as never
+const step = (turnId: string, agentId?: string) => ({ turnId, index: 0, model: 'claude-sonnet-5-5', messageCount: 1, ...(agentId === undefined ? {} : { agentId }) })
+const end = (reason: 'prompt_input_exit' | 'clear' | 'resume' | 'other', sessionId: string) => ({ reason, sessionId, resume: { id: sessionId } }) as never
 const pulse = (args: string) => ({ command: 'pulse', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } }) as never
 
 async function run(step: AsyncIterable<unknown>): Promise<void> {
@@ -180,15 +252,48 @@ describe('this session', () => {
 describe('the file', () => {
   test('round trip, and junk is refused', () => {
     const file = fileOf({ id: 's1', now: T0, every: 2000, project: 'claude', title: 'Refactor auth', status: { state: 'working', since: T0, words: 'Thinking' } })
-    expect(parseFile(JSON.stringify(file))).toStrictEqual(file)
-    expect(parseFile('{"v":1,')).toBeUndefined()
-    expect(parseFile(JSON.stringify({ ...file, id: '../evil' }))).toBeUndefined()
-    expect(parseFile(JSON.stringify({ ...file, state: 'exploded' }))).toBeUndefined()
-    expect(parseFile(JSON.stringify({ ...file, every: 0 }))).toBeUndefined()
+    expect(parseFile(JSON.stringify(file), T0)).toStrictEqual(file)
+    expect(parseFile('{"v":1,', T0)).toBeUndefined()
+    expect(parseFile('', T0)).toBeUndefined()
+    expect(parseFile(JSON.stringify({ ...file, id: '../evil' }), T0)).toBeUndefined()
+    expect(parseFile(JSON.stringify({ ...file, state: 'exploded' }), T0)).toBeUndefined()
+    expect(parseFile(JSON.stringify({ ...file, every: 0 }), T0)).toBeUndefined()
+  })
+
+  test('a beat in the future is cut back to the reader\'s clock, so the file goes offline like any other', () => {
+    const file = fileOf({ id: 's2', now: T0 + 3_600_000, every: 2000, project: 'claude', status: { state: 'needs', since: T0 + 3_600_000, words: 'Approve Bash' } })
+    const read = parseFile(JSON.stringify(file), T0)
+    expect(read?.beat).toBe(T0 + SKEW_MS)
+    expect(read?.since).toBe(T0 + SKEW_MS)
+    // A clock a little ahead is left as it is.
+    expect(parseFile(JSON.stringify({ ...file, beat: T0 + 1000, since: T0 }), T0)?.beat).toBe(T0 + 1000)
+    const board = (now: number) => viewOf({ self: null, now, pin: '', files: read === undefined ? [] : [read] })
+    expect(board(T0).counts.needs).toBe(1)
+    expect(board(T0 + 60_000).counts).toEqual({ ...emptyCounts(), offline: 1 })
+    expect(board(T0 + 60_000).oldestNeed).toBeNull()
+  })
+
+  test('which files are swept: regular files named for a session id, a day old, never this session\'s, a few at a look', () => {
+    const entry = (name: string, age: number, more: { kind?: 'file' | 'dir' | 'other'; isLink?: boolean; size?: number } = {}) => ({ name, kind: 'file' as const, size: 120, mtimeMs: T0 - age, isLink: false, ...more })
+    const listed = [
+      entry('old.json', STALE_MS),
+      entry('empty.json', STALE_MS + 1, { size: 0 }),
+      entry('fresh.json', STALE_MS - 1),
+      entry('s1.json', 2 * STALE_MS),
+      entry('notes.txt', 2 * STALE_MS),
+      entry('not an id.json', 2 * STALE_MS),
+      entry('.json', 2 * STALE_MS),
+      // As the host lists a link or a folder: no size, no time.
+      { name: 'link.json', kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true },
+      { name: 'dir.json', kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false },
+    ]
+    expect(staleNames(listed, 's1.json', T0)).toEqual(['old.json', 'empty.json'])
+    const many = Array.from({ length: SWEEP_MAX + 5 }, (_, at) => entry(`gone${at}.json`, 3 * STALE_MS))
+    expect(staleNames(many, undefined, T0)).toHaveLength(SWEEP_MAX)
   })
 
   test('text from another file is cleaned: no control or direction characters, cut short', () => {
-    const file = parseFile(JSON.stringify({ v: 1, id: 's2', beat: T0, every: 2000, project: 'p', since: T0 + 99, state: 'idle', words: 'a‮b\nc', title: 'x'.repeat(200) }))
+    const file = parseFile(JSON.stringify({ v: 1, id: 's2', beat: T0, every: 2000, project: 'p', since: T0 + 99, state: 'idle', words: 'a‮b\nc', title: 'x'.repeat(200) }), T0)
     expect(file?.words).toBe('a b c')
     expect(file?.title?.length).toBe(60)
     expect(file?.since).toBe(T0)
@@ -331,6 +436,8 @@ for (const surface of SURFACES) {
         expect(own(world)?.words).toBe('Approve Bash')
       }
       await $.tool.call({ tool: 'Bash', command: 'ls' })
+      expect(world.waits).toBe(1)
+      expect(world.calls.map(call => call.tool)).toEqual(['Bash'])
       await world.clock.advance(1000)
       expect(own(world)?.state).toBe('working')
     })
@@ -344,6 +451,7 @@ for (const surface of SURFACES) {
         expect(own(world)?.words).toBe('Answer a question')
       }
       await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
+      expect(world.waits).toBe(1)
       await world.clock.advance(1000)
       expect(own(world)?.state).toBe('working')
     })
@@ -369,7 +477,11 @@ for (const surface of SURFACES) {
       expect(await band.find({ type: 'Text', text: '◐ 1 working' })).toBeDefined()
       await band.unmount()
 
-      expect((await $.command.run(pulse('next'))).text).toBe('Refactor auth flow needs you: Approve Bash (waited 6m).')
+      // The words come from another session's file: the answer is for the person alone, never for the model.
+      const said = await $.command.run(pulse('next'))
+      expect(said.text).toBe('Refactor auth flow needs you: Approve Bash (waited 6m).')
+      expect(said.isTextDisplayOnly).toBe(true)
+      expect(said.context).toBeUndefined()
       expect(world.toasts).toContain('Refactor auth flow needs you: Approve Bash (waited 6m).')
     })
 
@@ -387,14 +499,24 @@ for (const surface of SURFACES) {
 }
 
 describe('the file on disk', () => {
-  test('the session ends: its file is closed and the others skip it', async ($, on) => {
+  test('the session ends: its file is removed, and no later beat brings it back', async ($, on) => {
     const world = engine(on, $)
     await $.session.start(begin)
     await world.clock.advance(1000)
-    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } } as never)
-    expect(own(world)?.closed).toBe(true)
+    expect(own(world)?.state).toBe('idle')
+    await $.session.end(end('prompt_input_exit', 's1'))
+    expect(names(world)).toEqual([])
+    expect(world.removed).toEqual([OWN])
     await world.clock.advance(5000)
-    expect(own(world)?.closed).toBe(true)
+    expect(names(world)).toEqual([])
+  })
+
+  test('a session that ends before it wrote a file leaves none', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await $.session.end(end('prompt_input_exit', 's1'))
+    await world.clock.advance(5000)
+    expect(names(world)).toEqual([])
   })
 
   test('/pulse name lasts: it goes into the file and comes back at the next start', async ($, on) => {
@@ -406,7 +528,159 @@ describe('the file on disk', () => {
     expect(labelOf(world.disk.get(OWN)?.text ?? '')).toBe('Review notes')
   })
 
-  test('writes only its own file, and only in the live folder', async ($, on) => {
+  test('a named session leaves its file closed at the end, so the name is there for a resume; readers skip it', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await $.command.run(pulse('name Review notes'))
+    await world.clock.advance(1000)
+    await $.session.end(end('prompt_input_exit', 's1'))
+    expect(own(world)?.closed).toBe(true)
+    expect(labelOf(world.disk.get(OWN)?.text ?? '')).toBe('Review notes')
+    expect(world.removed).toEqual([])
+    await world.clock.advance(5000)
+    expect(own(world)?.closed).toBe(true)
+    expect(viewOf({ self: null, now: world.clock.now(), pin: '', files: [own(world) as LiveFile] }).rows).toEqual([])
+  })
+
+  test('a resume in a new process reads the name back from the closed file and beats it again', async ($, on) => {
+    const world = engine(on, $)
+    world.disk.set(OWN, { text: JSON.stringify({ v: 1, id: 's1', beat: 0, every: 5000, project: 'web-app', title: 'Review notes', state: 'idle', since: 0, words: 'Closed', closed: true, label: 'Review notes' }), mtimeMs: 0 })
+    await world.clock.advance(3_600_000)
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    expect(own(world)?.closed).toBeUndefined()
+    expect(own(world)?.title).toBe('Review notes')
+    expect(own(world)?.beat).toBe(3_601_000)
+  })
+
+  test('/clear: the old id\'s file goes and the new id beats, with an end seen or without one', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s1.json'])
+    // The end comes first; the process goes on under a new id, with no start.
+    await $.session.end(end('clear', 's1'))
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual([])
+    world.id = 's2'
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s2.json'])
+    expect(live(world, 's2')?.state).toBe('idle')
+    // No end seen: the id just moves.
+    world.id = 's3'
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s3.json'])
+    expect(world.removed).toEqual([OWN, `${LIVE}/s2.json`])
+  })
+
+  test('a resume back to an id that ended earlier in this process beats again', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    await $.session.end(end('resume', 's1'))
+    world.id = 's2'
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s2.json'])
+    await $.session.end(end('resume', 's2'))
+    world.id = 's1'
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s1.json'])
+    expect(own(world)?.closed).toBeUndefined()
+    expect(own(world)?.beat).toBe(3000)
+    // And it keeps beating: an idle file every 5 s.
+    await world.clock.advance(5000)
+    expect(own(world)?.beat).toBe(8000)
+    // The same with nothing seen of the id in between: two ends inside one tick.
+    await $.session.end(end('resume', 's1'))
+    await $.session.end(end('resume', 's2'))
+    await world.clock.advance(1000)
+    expect(names(world)).toEqual(['s1.json'])
+    expect(own(world)?.beat).toBe(9000)
+  })
+
+  test('a peer\'s file caught half written or empty keeps what it said before; one never read whole shows nothing', async ($, on) => {
+    const world = engine(on, $)
+    peer(world, { id: 'p1', state: 'working', words: 'Thinking', title: 'Fix flaky test' })
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    const rows = async (): Promise<string[]> => {
+      const ui = await $.ui.mount({ plugin: 'session-pulse', surface: 'terminal', component: 'Pane', requestId: 'pulse', props: PANE })
+      const keys = (await ui.findAll({ type: 'Box' })).map(box => String(box.props.key)).filter(key => key.startsWith('row-'))
+      const said = (await ui.find({ type: 'Box', key: 'row-p1' }))?.text ?? ''
+      await ui.unmount()
+      return [...keys, said]
+    }
+    expect(await rows()).toEqual(['row-s1', 'row-p1', expect.stringContaining('Thinking')])
+    const whole = JSON.stringify({ v: 1, id: 'p1', beat: world.clock.now() + 4000, every: 2000, project: 'claude', title: 'Fix flaky test', state: 'working', since: 0, words: 'Running Bash' })
+    // Half of the next write, then none of it yet, then nothing but a new session's first empty file.
+    world.disk.set(`${LIVE}/p1.json`, { text: whole.slice(0, 40), mtimeMs: world.clock.now() })
+    world.disk.set(`${LIVE}/p2.json`, { text: '{"v":1,"id":"p2","beat":', mtimeMs: world.clock.now() })
+    world.disk.set(`${LIVE}/p3.json`, { text: '', mtimeMs: world.clock.now() })
+    await world.clock.advance(2000)
+    expect(await rows()).toEqual(['row-s1', 'row-p1', expect.stringContaining('Thinking')])
+    world.disk.set(`${LIVE}/p1.json`, { text: '', mtimeMs: world.clock.now() })
+    await world.clock.advance(2000)
+    expect(await rows()).toEqual(['row-s1', 'row-p1', expect.stringContaining('Thinking')])
+    world.disk.set(`${LIVE}/p1.json`, { text: whole, mtimeMs: world.clock.now() })
+    await world.clock.advance(2000)
+    expect(await rows()).toEqual(['row-s1', 'row-p1', expect.stringContaining('Running Bash')])
+    expect(world.removed).toEqual([])
+  })
+
+  test('a file that claims a beat in the future does not stay on top: it goes offline once it stops', async ($, on) => {
+    const world = engine(on, $, T0)
+    peer(world, { id: 'p9', state: 'needs', words: 'Approve Bash', title: 'From the future', beat: T0 + 30 * STALE_MS, since: T0 + 30 * STALE_MS })
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    expect((await $.command.run(pulse('next'))).text).toBe('From the future needs you: Approve Bash (waited <1m).')
+    await world.clock.advance(60_000)
+    expect((await $.command.run(pulse('next'))).text).toBe('No other session waits on you.')
+    const ui = await $.ui.mount({ plugin: 'session-pulse', surface: 'terminal', component: 'Pane', requestId: 'pulse', props: PANE })
+    expect((await ui.find({ type: 'Box', key: 'row-p9' }))?.text).toMatch(/Offline/)
+    await ui.unmount()
+  })
+
+  test('files of sessions long gone are swept from the live folder, and nothing else is', async ($, on) => {
+    const world = engine(on, $, T0)
+    const old = { text: '{"v":1}', mtimeMs: T0 - STALE_MS - 1000 }
+    peer(world, { id: 'p1', state: 'working', words: 'Thinking' })
+    peer(world, { id: 'gone1', state: 'idle', words: 'Idle' }, STALE_MS)
+    peer(world, { id: 'gone2', state: 'idle', words: 'Closed', closed: true }, 3 * STALE_MS)
+    world.disk.set(`${LIVE}/gone3.json`, { text: '', mtimeMs: T0 - 2 * STALE_MS })
+    // Another session sweeps this one first: its removal fails here, and costs nothing.
+    world.disk.set(`${LIVE}/raced.json`, old)
+    world.lost.add(`${LIVE}/raced.json`)
+    // Not Pulse's to touch: other names, a link, a folder, anything outside the live folder.
+    world.disk.set(`${LIVE}/notes.txt`, old)
+    world.disk.set(`${LIVE}/not an id.json`, old)
+    world.disk.set(`${LIVE}/link.json`, { text: '', mtimeMs: 0, kind: 'other', isLink: true })
+    world.disk.set(`${LIVE}/dir.json`, { text: '', mtimeMs: 0, kind: 'dir' })
+    world.disk.set('/home/user/.claude/session-pulse/old.json', old)
+    world.disk.set('/home/user/.claude/settings.json', old)
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    expect([...world.removed].sort()).toEqual([`${LIVE}/gone1.json`, `${LIVE}/gone2.json`, `${LIVE}/gone3.json`])
+    expect(names(world)).toEqual(['dir.json', 'link.json', 'not an id.json', 'notes.txt', 'p1.json', 's1.json'])
+    expect(world.disk.has('/home/user/.claude/session-pulse/old.json')).toBe(true)
+    expect(world.disk.has('/home/user/.claude/settings.json')).toBe(true)
+    // The board goes on: the session that works is still there.
+    const ui = await $.ui.mount({ plugin: 'session-pulse', surface: 'terminal', component: 'Pane', requestId: 'pulse', props: PANE })
+    expect(await ui.find({ type: 'Box', key: 'row-p1' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a folder left full is swept a few files at a look, never all in one beat', async ($, on) => {
+    const world = engine(on, $, T0)
+    for (let at = 0; at < SWEEP_MAX + 5; at += 1) world.disk.set(`${LIVE}/gone${at}.json`, { text: '{}', mtimeMs: T0 - 2 * STALE_MS })
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    expect(world.removed).toHaveLength(SWEEP_MAX)
+    await world.clock.advance(2000)
+    expect(world.removed).toHaveLength(SWEEP_MAX + 5)
+    expect(names(world)).toEqual(['s1.json'])
+  })
+
+  test('writes and removes only in the live folder: its own file, never another session\'s that still beats', async ($, on) => {
     const world = engine(on, $)
     peer(world, { id: 'p1', state: 'working', words: 'Thinking' })
     const before = world.disk.get(`${LIVE}/p1.json`)?.text
@@ -414,6 +688,62 @@ describe('the file on disk', () => {
     await world.clock.advance(10_000)
     expect([...world.disk.keys()].sort()).toEqual([`${LIVE}/p1.json`, OWN])
     expect(world.disk.get(`${LIVE}/p1.json`)?.text).toBe(before)
+    world.id = 's2'
+    await world.clock.advance(10_000)
+    await $.session.end(end('prompt_input_exit', 's2'))
+    const touched = [...world.disk.keys(), ...world.removed]
+    expect(touched.every(path => path.startsWith(`${LIVE}/`))).toBe(true)
+    expect(world.removed).toEqual([OWN, `${LIVE}/s2.json`])
+    expect(world.disk.get(`${LIVE}/p1.json`)?.text).toBe(before)
+  })
+
+  test('a second start does not leave two ticks running', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await $.session.start(begin)
+    await $.session.start(begin)
+    const before = world.ticks
+    await world.clock.advance(3000)
+    expect(world.ticks - before).toBe(3)
+  })
+})
+
+describe('agents', () => {
+  test('a subagent\'s turn is not this session\'s: it neither restarts the clock nor wakes a finished session', async ($, on) => {
+    const world = engine(on, $)
+    await $.session.start(begin)
+    await world.clock.advance(1000)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await world.clock.advance(60_000)
+    expect([own(world)?.state, own(world)?.since, own(world)?.words]).toEqual(['working', 1000, 'Thinking'])
+
+    // A subagent starts, writes and ends inside the main turn.
+    await $.turn.start({ text: 'look', turnId: 'a-t1', agentId: 'a1' })
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since, own(world)?.words]).toEqual(['working', 1000, 'Thinking'])
+    await run($.turn.step(step('a-t1', 'a1')))
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since, own(world)?.words]).toEqual(['working', 1000, 'Thinking'])
+    await $.turn.complete(complete('answer', 'a-t1', 'a1'))
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since, own(world)?.words]).toEqual(['working', 1000, 'Thinking'])
+
+    // The main turn goes on where it was, then ends.
+    await run($.turn.step(step('t1')))
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since, own(world)?.words]).toEqual(['working', 1000, 'Writing'])
+    await $.turn.complete(complete('answer'))
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since]).toEqual(['ready', 65_000])
+
+    // A background agent's turn after that: the session stays ready, whatever the agent does.
+    await $.turn.start({ text: 'more', turnId: 'a-t2', agentId: 'a1' })
+    await run($.turn.step(step('a-t2', 'a1')))
+    await world.clock.advance(1000)
+    expect([own(world)?.state, own(world)?.since]).toEqual(['ready', 65_000])
+    await $.turn.complete(complete('error', 'a-t2', 'a1'))
+    await world.clock.advance(60_000)
+    expect([own(world)?.state, own(world)?.since]).toEqual(['ready', 65_000])
   })
 })
 
@@ -425,9 +755,12 @@ describe('pin while waiting', () => {
     await $.turn.start({ text: 'go', turnId: 't1' })
     world.during = async () => {
       await world.clock.advance(4000)
+      expect(own(world)?.state).toBe('needs')
     }
     await $.tool.call({ tool: 'Bash', command: 'ls' })
+    expect(world.waits).toBe(1)
     expect(world.calls.map(call => call.tool)).toEqual(['Bash'])
+    expect(world.checks).toEqual(['Bash'])
   })
 
   test('on: pins this session while it waits, unpins after; only ever "self"', async ($, on) => {
@@ -461,9 +794,30 @@ describe('pin while waiting', () => {
     }
     await $.tool.call({ tool: 'Bash', command: 'ls' })
     await world.clock.advance(2000)
-    expect(world.calls.filter(call => call.tool === PIN_TOOL)).toHaveLength(1)
+    // One try: the check was asked once about the pin, Pulse refused its own call, and the app's tool never ran.
+    expect(world.checks.filter(tool => tool === PIN_TOOL)).toHaveLength(1)
+    expect(world.calls.filter(call => call.tool === PIN_TOOL)).toHaveLength(0)
     const ui = await $.ui.mount({ plugin: 'session-pulse', surface: 'desktop', component: 'Pane', requestId: 'pulse', props: PANE })
     expect(await ui.find({ type: 'Text', text: /stopped \(the app asks before each pin\)/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a pin somebody else asks for (the model) is not Pulse\'s to refuse: its prompt waits on you like any tool\'s', async ($, on) => {
+    const world = engine(on, $)
+    world.verdicts[PIN_TOOL] = 'ask'
+    await $.session.start(begin)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    world.during = async () => {
+      await world.clock.advance(3000)
+      expect([own(world)?.state, own(world)?.words]).toEqual(['needs', 'Approve set_pinned'])
+    }
+    await $.tool.call({ tool: PIN_TOOL, session_id: 'local_1', pinned: true } as never)
+    expect(world.waits).toBe(1)
+    expect(world.calls.map(call => call.input)).toEqual([{ session_id: 'local_1', pinned: true }])
+    await world.clock.advance(1000)
+    expect(own(world)?.state).toBe('working')
+    const ui = await $.ui.mount({ plugin: 'session-pulse', surface: 'desktop', component: 'Pane', requestId: 'pulse', props: PANE })
+    expect(await ui.find({ type: 'Text', text: /Pin while waiting: off/ })).toBeDefined()
     await ui.unmount()
   })
 

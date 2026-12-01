@@ -11,6 +11,7 @@ import type {
   AtlasRequest,
   AtlasRequestStatus,
   AtlasState,
+  AtlasSuggested,
   AtlasTask,
   AtlasTaskKind,
   AtlasTaskStatus,
@@ -25,11 +26,12 @@ import {
   endingQuestion,
   firstLine,
   GOAL_TOOL,
-  norm,
+  keyOf,
   type Notice,
   notices,
   posix,
   rawOf,
+  same,
   sentences,
   SESSION_TOOLS,
   sessionRefOf,
@@ -82,36 +84,85 @@ function list<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
+type Row = Record<string, unknown>
+
+// The rows of a saved list that have the shape the map reads. The store is a file on disk that other
+// sessions and versions write too: a row that is not an object, or lacks what the reducers and the
+// pane read, is left out, so nothing later meets a null or a text that is not one.
+function rows<T>(value: unknown, isValid: (row: Row) => boolean): T[] {
+  return list<unknown>(value).filter(row => Boolean(row) && typeof row === 'object' && !Array.isArray(row) && isValid(row as Row)) as T[]
+}
+
+function texts(row: Row, ...keys: string[]): boolean {
+  return keys.every(key => typeof row[key] === 'string')
+}
+
+function numbers(row: Row, ...keys: string[]): boolean {
+  return keys.every(key => typeof row[key] === 'number' && Number.isFinite(row[key]))
+}
+
+function oneOf(value: unknown, ...allowed: string[]): boolean {
+  return typeof value === 'string' && allowed.includes(value)
+}
+
+function strings(value: unknown): string[] {
+  return list<unknown>(value).filter((x): x is string => typeof x === 'string')
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+// A saved summary, with every list a list.
+function suggestedOf(value: unknown): AtlasSuggested | null {
+  const v = rawOf(value)
+  if (!oneOf(v.by, 'haiku', 'claude') || !numbers(v, 'at')) return null
+  return {
+    by: v.by as AtlasSuggested['by'],
+    at: v.at as number,
+    turn: numbers(v, 'turn') ? (v.turn as number) : 0,
+    title: textOrNull(v.title),
+    goal: textOrNull(v.goal),
+    now: textOrNull(v.now),
+    outstanding: strings(v.outstanding),
+    threads: strings(v.threads),
+    done: strings(v.done),
+  }
+}
+
 // A saved map read back after a restart. Agents and background shells die with the process, so what
-// was running is marked stopped.
+// was running is marked stopped. Rows that do not have the map's shape are left out.
 export function hydrate(raw: unknown, sessionId: string, root: string, now: number): AtlasState {
   const fresh = emptyState(sessionId, root, now)
-  const s = rawOf(raw) as Partial<AtlasState>
+  const s = rawOf(raw)
   if (s.v !== 2) return fresh
+  const requests = rows<AtlasRequest>(s.requests, r => texts(r, 'id', 'text') && numbers(r, 'turn', 'at') && oneOf(r.status, 'working', 'answered', 'waiting', 'stopped', 'error'))
+  const tasks = rows<AtlasTask>(s.tasks, t => texts(t, 'id', 'text') && numbers(t, 'at', 'updatedAt') && oneOf(t.status, 'running', 'pending', 'done', 'failed', 'stopped') && oneOf(t.kind, 'agent', 'background', 'session', 'todo', 'plan', 'you'))
+  const goal = rawOf(s.goal)
   return {
     ...fresh,
-    startedAt: typeof s.startedAt === 'number' ? s.startedAt : now,
-    lastActive: typeof s.lastActive === 'number' ? s.lastActive : now,
-    turn: typeof s.turn === 'number' ? s.turn : 0,
-    seq: typeof s.seq === 'number' ? s.seq : 0,
-    title: typeof s.title === 'string' ? s.title : null,
-    firstAsk: typeof s.firstAsk === 'string' ? s.firstAsk : (list<AtlasRequest>(s.requests).map(r => r.text).filter(isSubstantive).map(t => clip(leadSentence(t), 160))[0] ?? null),
-    goal: s.goal && typeof s.goal.text === 'string' ? s.goal : null,
-    claudeGoal: typeof s.claudeGoal === 'string' ? s.claudeGoal : null,
-    suggested: s.suggested && typeof s.suggested === 'object' ? s.suggested : null,
-    dismissed: list<string>(s.dismissed).filter(x => typeof x === 'string'),
-    requests: list<AtlasRequest>(s.requests).map(r => (r.status === 'working' ? { ...r, status: 'stopped' as const, endedAt: r.endedAt ?? now } : r)),
-    tasks: list<AtlasTask>(s.tasks).map(t => {
+    startedAt: numbers(s, 'startedAt') ? (s.startedAt as number) : now,
+    lastActive: numbers(s, 'lastActive') ? (s.lastActive as number) : now,
+    turn: numbers(s, 'turn') ? (s.turn as number) : 0,
+    seq: numbers(s, 'seq') ? (s.seq as number) : 0,
+    title: textOrNull(s.title),
+    firstAsk: typeof s.firstAsk === 'string' ? s.firstAsk : (requests.map(r => r.text).filter(isSubstantive).map(t => clip(leadSentence(t), 160))[0] ?? null),
+    goal: texts(goal, 'text') && numbers(goal, 'at') ? { text: goal.text as string, at: goal.at as number, ...(goal.accepted === true ? { accepted: true as const } : {}) } : null,
+    claudeGoal: textOrNull(s.claudeGoal),
+    suggested: suggestedOf(s.suggested),
+    dismissed: strings(s.dismissed),
+    requests: requests.map(r => (r.status === 'working' ? { ...r, status: 'stopped' as const, endedAt: r.endedAt ?? now } : r)),
+    tasks: tasks.map(t => {
       if (t.status === 'running' && (t.kind === 'agent' || t.kind === 'background')) return { ...t, status: 'stopped' as const, updatedAt: now }
       // A task sent to Claude before a restart: the turn or the agent died with the process.
       if (t.status === 'running' && t.dispatch) return { ...t, status: 'pending' as const, dispatch: null, note: 'Interrupted when the session restarted.', updatedAt: now }
       return t
     }),
-    questions: list<AtlasQuestion>(s.questions),
-    chapters: list<AtlasChapter>(s.chapters),
-    activity: list<AtlasActivity>(s.activity).map(a => (a.state === 'running' ? { ...a, state: 'failed' as const, endedAt: a.endedAt ?? now } : a)),
-    files: list<AtlasFile>(s.files),
-    pendingNotes: list<string>(s.pendingNotes).filter(x => typeof x === 'string'),
+    questions: rows<AtlasQuestion>(s.questions, q => texts(q, 'id', 'text') && numbers(q, 'at') && oneOf(q.status, 'open', 'answered', 'dropped') && oneOf(q.by, 'claude', 'you')),
+    chapters: rows<AtlasChapter>(s.chapters, c => texts(c, 'id', 'title') && numbers(c, 'at', 'turn')),
+    activity: rows<AtlasActivity>(s.activity, a => texts(a, 'id', 'label') && numbers(a, 'at') && oneOf(a.state, 'running', 'done', 'failed')).map(a => (a.state === 'running' ? { ...a, state: 'failed' as const, endedAt: a.endedAt ?? now } : a)),
+    files: rows<AtlasFile>(s.files, f => texts(f, 'path') && numbers(f, 'reads', 'writes', 'at') && oneOf(f.lastOp, 'read', 'write')),
+    pendingNotes: strings(s.pendingNotes),
   }
 }
 
@@ -162,8 +213,12 @@ export function currentRequest(s: AtlasState): AtlasRequest | null {
   return s.requests[s.requests.length - 1] ?? null
 }
 
-// The first line of a prompt Atlas sent for one of your tasks: "Atlas task k3: ...".
-const TASK_PROMPT = /^Atlas task (k\d+):/m
+// The first line of a prompt Atlas sent for one of your tasks: "Atlas task k3: ...", or with a note
+// in brackets after the id when the task is a suggestion you accepted.
+const TASK_PROMPT = /^Atlas task (k\d+)(?: \([^)\n]*\))?:/m
+
+// How a text that a summary wrote, and you accepted, is marked wherever it goes on to Claude.
+export const ACCEPTED_MARK = '(a suggestion the user accepted)'
 
 // A new prompt from you: a request row starts, and Claude's open questions count as answered by it. A
 // prompt Atlas sent for one of your tasks shows as that task and links to it.
@@ -286,13 +341,20 @@ function trimTasks(items: AtlasTask[]): AtlasTask[] {
   return keep(items.filter(t => !drop.has(t.id)), LIMITS.tasks)
 }
 
-export function addTask(s: AtlasState, text: string, kind: AtlasTaskKind, ref: string | null, status: AtlasTaskStatus, now: number): AtlasState {
+// The open task of yours that says the same as `text`, when there is one. addTask adds no second one.
+export function yourOpenTask(s: AtlasState, text: string): AtlasTask | undefined {
+  const body = clip(text, 120)
+  return s.tasks.find(t => t.kind === 'you' && isOpen(t) && same(t.text, body))
+}
+
+// A new task. `accepted` marks a task of yours whose words a summary wrote and you took on.
+export function addTask(s: AtlasState, text: string, kind: AtlasTaskKind, ref: string | null, status: AtlasTaskStatus, now: number, accepted = false): AtlasState {
   const body = clip(text, 120)
   if (!body) return s
   if (ref && s.tasks.some(t => t.kind === kind && t.ref === ref)) return s
-  if (kind === 'you' && s.tasks.some(t => t.kind === 'you' && isOpen(t) && norm(t.text) === norm(body))) return s
+  if (kind === 'you' && yourOpenTask(s, body)) return s
   const [id, next] = nextId(s, 'k')
-  const made: AtlasTask = { id, text: body, status, kind, ref, at: now, updatedAt: now, turn: s.turn }
+  const made: AtlasTask = { id, text: body, status, kind, ref, at: now, updatedAt: now, turn: s.turn, ...(accepted && kind === 'you' ? { accepted: true as const } : {}) }
   return { ...next, tasks: trimTasks([...next.tasks, made]) }
 }
 
@@ -312,7 +374,7 @@ export function setTaskByRef(s: AtlasState, ref: string, status: AtlasTaskStatus
 
 // A press or command on one task. Only your own tasks change state by hand; the engine owns the rest.
 // Any task can be removed, for example one whose end the engine never reported. Reopening a task that
-// closed without you keeps summaries from closing it again.
+// closed without you keeps summaries from offering to close it again.
 export function setTask(s: AtlasState, id: string, status: AtlasTaskStatus | 'drop', now: number): AtlasState {
   const hit = s.tasks.find(t => t.id === id)
   if (!hit) return s
@@ -360,13 +422,18 @@ export function releaseTask(s: AtlasState, id: string, note: string, now: number
   return patchTask(s, id, t => (t.kind !== 'you' || t.status === 'done' ? t : { ...t, status: 'pending', dispatch: null, note: clip(note, 160) || null, updatedAt: now }))
 }
 
-// Closed without you: by Claude's "Atlas: done" line, or by a summary. A summary leaves alone a task you
-// reopened after it closed without you.
-export function closeTask(s: AtlasState, id: string, by: 'claude' | 'summary', note: string | null, now: number): AtlasState {
+// Closed without your press, by Claude's own report: its "Atlas: done" line, or the end of the
+// background agent you gave the task to. A summary never closes a task; it only offers (looksFinished).
+export function closeTask(s: AtlasState, id: string, note: string | null, now: number): AtlasState {
   return patchTask(s, id, t => {
-    if (t.kind !== 'you' || t.status === 'done' || (by === 'summary' && t.keepOpen)) return t
-    return { ...t, status: 'done', closedBy: by, note: note ? clip(note, 160) : null, dispatch: null, updatedAt: now }
+    if (t.kind !== 'you' || t.status === 'done') return t
+    return { ...t, status: 'done', closedBy: 'claude', note: note ? clip(note, 160) : null, dispatch: null, updatedAt: now }
   })
+}
+
+// "Still open" on a task a summary reads as finished: summaries stop offering to close it.
+export function keepTaskOpen(s: AtlasState, id: string): AtlasState {
+  return patchTask(s, id, t => (t.kind !== 'you' || t.keepOpen ? t : { ...t, keepOpen: true }))
 }
 
 export type Report = { done: boolean; ids: string[]; reason: string | null }
@@ -398,7 +465,7 @@ export function applyReports(s: AtlasState, answer: string, now: number): AtlasS
   for (const r of reports) {
     const waiting = next.tasks.filter(t => t.kind === 'you' && t.status === 'running' && t.dispatch)
     const ids = r.ids.length ? r.ids : waiting.length === 1 && waiting[0] ? [waiting[0].id] : []
-    for (const id of ids) next = r.done ? closeTask(next, id, 'claude', outcome, now) : releaseTask(next, id, r.reason ?? 'Claude could not finish it.', now)
+    for (const id of ids) next = r.done ? closeTask(next, id, outcome, now) : releaseTask(next, id, r.reason ?? 'Claude could not finish it.', now)
   }
   return next
 }
@@ -414,7 +481,7 @@ export function agentFinished(s: AtlasState, agentId: string, reason: string, an
     ? releaseTask(s, task.id, reason === 'aborted' ? 'The background agent was stopped.' : 'The background agent failed.', now)
     : said && !said.done
       ? releaseTask(s, task.id, said.reason ?? 'The background agent could not finish it.', now)
-      : closeTask(s, task.id, 'claude', outcome, now)
+      : closeTask(s, task.id, outcome, now)
   const finished = next.tasks.find(t => t.id === task.id)?.status === 'done'
   return addNote(next, `Conversation Atlas: a background agent the user started ${finished ? 'finished' : 'did not finish'} the task "${task.text}".${outcome ? ` Its answer began: "${outcome}"` : ''}`)
 }
@@ -544,7 +611,7 @@ export function addChapter(s: AtlasState, title: string, summary: string, now: n
   const text = clip(title, 60)
   if (!text) return s
   const last = s.chapters[s.chapters.length - 1]
-  if (last && norm(last.title) === norm(text)) return s
+  if (last && same(last.title, text)) return s
   const [id, next] = nextId(s, 'c')
   const made: AtlasChapter = { id, title: text, summary: clip(summary, 140) || null, at: now, turn: s.turn }
   return { ...next, chapters: keep([...next.chapters, made], LIMITS.chapters) }
@@ -557,9 +624,11 @@ export function chapterOf(s: AtlasState, turn: number): AtlasChapter | null {
   return hit
 }
 
-export function setGoal(s: AtlasState, text: string, now: number): AtlasState {
+// Your goal. `accepted` marks one whose words you did not type: the summary's reading, or Claude
+// Code's /goal, pinned or taken with a press.
+export function setGoal(s: AtlasState, text: string, now: number, accepted = false): AtlasState {
   const body = clip(text, 200)
-  return body ? { ...s, goal: { text: body, at: now } } : s
+  return body ? { ...s, goal: { text: body, at: now, ...(accepted ? { accepted: true as const } : {}) } } : s
 }
 
 export function clearGoal(s: AtlasState): AtlasState {
@@ -571,7 +640,7 @@ export function setClaudeGoal(s: AtlasState, condition: string): AtlasState {
   return text ? { ...s, claudeGoal: text } : s
 }
 
-// ---------------------------------------------------------------- summaries (suggestions only)
+// ---------------------------------------------------------------- summaries (suggestions, and the automatic title and goal)
 
 export type ParsedSummary = {
   title: string | null
@@ -583,23 +652,28 @@ export type ParsedSummary = {
   done?: string[]
 }
 
-// A new summary. Its goal becomes the automatic goal, but a rewording of the same goal keeps the old
-// words and a summary with no goal keeps the last one, so the goal does not flicker.
+// A new summary. Two things it says take effect by themselves: its title names the session in the
+// pane, and its goal becomes the automatic goal (shown as "auto", never sent with your prompts, and
+// under any goal you set). A rewording of the same goal keeps the old words and a summary with no goal
+// keeps the last one, so the goal does not flicker. Everything else stays a suggestion until you press:
+// outstanding work, open threads, and the tasks of yours it reads as finished. It closes no task.
 export function applySuggested(s: AtlasState, p: ParsedSummary, by: 'haiku' | 'claude', now: number): AtlasState {
   const old = s.suggested?.goal ?? null
   const goal = p.goal ? (old && similar(old, p.goal) ? old : p.goal) : old
-  let next: AtlasState = {
+  return {
     ...s,
     title: p.title ?? s.title,
-    suggested: { by, at: now, turn: s.turn, title: p.title, goal, now: p.now, outstanding: p.outstanding, threads: p.threads },
+    suggested: { by, at: now, turn: s.turn, title: p.title, goal, now: p.now, outstanding: p.outstanding, threads: p.threads, done: p.done ?? [] },
   }
-  for (const id of p.done ?? []) {
-    const t = next.tasks.find(x => x.id === id)
-    // Work still queued for Claude, or with a background agent, ends by its own signal.
-    if (!t || (t.dispatch && (t.dispatch.mode === 'background' || !t.dispatch.requestId))) continue
-    next = closeTask(next, id, 'summary', null, now)
-  }
-  return next
+}
+
+// The latest summary reads this task of yours as finished, and the pane offers to close it. Not for a
+// task you said is still open, or one whose end comes by its own signal: still queued for Claude, or
+// with a background agent.
+export function looksFinished(s: AtlasState, t: AtlasTask): boolean {
+  if (t.kind !== 'you' || !isOpen(t) || t.keepOpen) return false
+  if (t.dispatch && (t.dispatch.mode === 'background' || !t.dispatch.requestId)) return false
+  return (s.suggested?.done ?? []).includes(t.id)
 }
 
 export type GoalSource = 'you' | 'claude-code' | 'summary' | 'first-request'
@@ -617,11 +691,11 @@ export function effectiveGoal(s: AtlasState): EffectiveGoal | null {
 }
 
 export function isDismissed(s: AtlasState, text: string): boolean {
-  return s.dismissed.includes(norm(text))
+  return s.dismissed.includes(keyOf(text))
 }
 
 export function dismiss(s: AtlasState, text: string): AtlasState {
-  const key = norm(text)
+  const key = keyOf(text)
   if (!key || s.dismissed.includes(key)) return s
   return { ...s, dismissed: keep([...s.dismissed, key], LIMITS.dismissed) }
 }
@@ -639,8 +713,13 @@ export function visibleSuggestions(s: AtlasState): { goal: string | null; now: s
 
 // ---------------------------------------------------------------- activity and files
 
-export function startActivity(s: AtlasState, a: Omit<AtlasActivity, 'state' | 'endedAt'>): AtlasState {
-  return { ...s, activity: keep([...s.activity, { ...a, state: 'running', endedAt: null }], LIMITS.activity) }
+// A tool call began: a running row, and the id to end it by. The id is one past the highest in the
+// map, so it is new among the rows there, also after a reload or a resume brought saved rows back.
+export function startActivity(s: AtlasState, a: Omit<AtlasActivity, 'id' | 'state' | 'endedAt'>): [string, AtlasState] {
+  let top = 0
+  for (const row of s.activity) top = Math.max(top, Number(/^a(\d+)$/.exec(row.id)?.[1] ?? 0))
+  const id = `a${top + 1}`
+  return [id, { ...s, activity: keep([...s.activity, { ...a, id, state: 'running', endedAt: null }], LIMITS.activity) }]
 }
 
 export function endActivity(s: AtlasState, id: string, state: 'done' | 'failed', now: number): AtlasState {
@@ -787,11 +866,17 @@ export function isSummary(value: unknown): value is SessionSummary {
 }
 
 // One short line beside each prompt so Claude works toward what you set: your goal, and your own open
-// tasks with their ids and the line that reports one finished.
+// tasks with their ids and the line that reports one finished. A goal or task whose words a summary
+// wrote, and you accepted, is marked as that: it is not passed on as something you wrote.
 export function alignmentLine(s: AtlasState): string | null {
   const mine = openTasks(s).filter(t => t.kind === 'you').slice(0, 5)
   if (!s.goal && !mine.length) return null
-  const parts = [s.goal ? `goal "${s.goal.text}"` : null, mine.length ? `open tasks ${mine.map(t => `[${t.id}] "${t.text}"`).join('; ')}` : null].filter(Boolean)
+  const mark = (accepted: boolean | undefined) => (accepted ? ` ${ACCEPTED_MARK}` : '')
+  const parts = [
+    s.goal ? `goal "${s.goal.text}"${mark(s.goal.accepted)}` : null,
+    mine.length ? `open tasks ${mine.map(t => `[${t.id}] "${t.text}"${mark(t.accepted)}`).join('; ')}` : null,
+  ].filter(Boolean)
+  const who = s.goal?.accepted || mine.some(t => t.accepted) ? 'set or accepted by the user' : 'set by the user'
   const report = mine.length ? ' When you finish one of these tasks, end your reply with the line "Atlas: done <id>".' : ''
-  return `Conversation Atlas, set by the user for this session: ${parts.join('. ')}.${report}`
+  return `Conversation Atlas, ${who} for this session: ${parts.join('. ')}.${report}`
 }

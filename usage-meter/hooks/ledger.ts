@@ -3,8 +3,8 @@
 
 import type { AgentInfo } from 'claude-code'
 
-import type { Account, AgentRow, Ctx, Ledger, Limit, Live, Sample, Tally, Ui, ViewId } from '../types'
-import { clip, fmtClock, fmtPct, fmtRate, fmtReset, fmtTokens, fmtUsd, oneLine, windowName } from './format'
+import type { Account, AgentRow, Ctx, Ledger, Limit, Live, Sample, Tally, Ui, ViewId, Win } from '../types'
+import { clip, fmtClock, fmtPct, fmtRate, fmtReset, fmtTokens, fmtUsd, fmtUsdAtLeast, oneLine, windowName } from './format'
 import { modelKey, priceFor } from './prices'
 import type { Price } from './prices'
 
@@ -54,18 +54,35 @@ export type UsageIn = {
   readonly output_tokens: number
   readonly cache_read_input_tokens: number
   readonly cache_creation_input_tokens: number
+  /**
+   * The part of the cache writes made for one hour, as `TurnUsage` splits them.
+   * Absent where no write named its lifetime (none was made, or the provider reports none).
+   */
+  readonly ephemeral_1h_input_tokens?: number
+}
+
+/** The cache writes of a usage made for one hour: 0 where it names none, never more than all its writes. */
+export function hourWrites(usage: UsageIn): number {
+  const hour = usage.ephemeral_1h_input_tokens
+  if (hour === undefined || !Number.isFinite(hour) || hour <= 0) return 0
+
+  return Math.min(hour, usage.cache_creation_input_tokens)
 }
 
 /**
- * Dollars for one usage at one price. `TurnUsage` does not split cache writes by
- * lifetime, so the 5-minute write price is assumed.
+ * Dollars for one usage at one price. Cache writes made for one hour cost `w1`. The
+ * rest cost the 5-minute `w5`, as do all the writes of a usage that names no
+ * lifetime: the engine's /cost prices them the same way.
  */
 export function costOf(price: Price, usage: UsageIn): number {
+  const hour = hourWrites(usage)
+
   return (
     (usage.input_tokens * price.in +
       usage.output_tokens * price.out +
       usage.cache_read_input_tokens * price.r +
-      usage.cache_creation_input_tokens * price.w5) /
+      (usage.cache_creation_input_tokens - hour) * price.w5 +
+      hour * price.w1) /
     1_000_000
   )
 }
@@ -77,21 +94,37 @@ export function turnUsd(usage: UsageIn & { readonly model: string }): number | u
   return price === undefined ? undefined : costOf(price, usage)
 }
 
+/** A tally's one-hour cache writes, kept absent while there are none. */
+const hourField = (tokens: number): number | undefined => (tokens > 0 ? tokens : undefined)
+
 export function addTally(tally: Tally, usage: UsageIn, usd: number | undefined): Tally {
-  return {
+  return compact({
     i: tally.i + usage.input_tokens,
     o: tally.o + usage.output_tokens,
     r: tally.r + usage.cache_read_input_tokens,
     w: tally.w + usage.cache_creation_input_tokens,
+    w1: hourField((tally.w1 ?? 0) + hourWrites(usage)),
     usd: tally.usd + (usd ?? 0),
     n: tally.n + 1,
     np: tally.np + (usd === undefined ? 1 : 0),
-  }
+  })
 }
 
 export function sumTally(a: Tally, b: Tally): Tally {
-  return { i: a.i + b.i, o: a.o + b.o, r: a.r + b.r, w: a.w + b.w, usd: a.usd + b.usd, n: a.n + b.n, np: a.np + b.np }
+  return compact({
+    i: a.i + b.i,
+    o: a.o + b.o,
+    r: a.r + b.r,
+    w: a.w + b.w,
+    w1: hourField((a.w1 ?? 0) + (b.w1 ?? 0)),
+    usd: a.usd + b.usd,
+    n: a.n + b.n,
+    np: a.np + b.np,
+  })
 }
+
+/** A tally's dollars as text: `$1.20`, or `$1.20+` when a turn in it had no price. */
+export const tallyUsd = (tally: Tally): string => (tally.np > 0 ? fmtUsdAtLeast(tally.usd) : fmtUsd(tally.usd))
 
 /** Cache read tokens over all input-side tokens, 0 to 1; undefined with no input. */
 export function hitRate(i: number, r: number, w: number): number | undefined {
@@ -129,8 +162,17 @@ export function sightOf(agent: AgentInfo): Sighting {
   })
 }
 
+/**
+ * The meter's own status word: the agent list stopped naming the agent before the
+ * meter saw how it ended. `$.agent.list()` never says it.
+ */
+export const ENDED = 'ended'
+
+/** How long an agent may be missing from the list before the meter takes it as ended. */
+export const GONE_GRACE = 60_000
+
 export const isEnded = (status: string): boolean =>
-  status === 'completed' || status === 'failed' || status === 'killed'
+  status === 'completed' || status === 'failed' || status === 'killed' || status === ENDED
 
 export const isBusy = (status: string): boolean =>
   status === 'running' || status === 'pending' || status === 'waiting'
@@ -143,6 +185,7 @@ function newRow(sight: Sighting, now: number): AgentRow {
   return compact({ ...sight, t: ZERO, runs: 0, first: now, last: now })
 }
 
+/** The row as the list names it now. A row the list names is not missing: `gone` goes. */
 function mergeSight(row: AgentRow, sight: Sighting): AgentRow {
   return compact({
     ...row,
@@ -153,11 +196,12 @@ function mergeSight(row: AgentRow, sight: Sighting): AgentRow {
     status: sight.status,
     teammate: sight.teammate,
     by: sight.by,
+    gone: undefined,
   })
 }
 
 const isSame = (a: AgentRow, b: AgentRow): boolean =>
-  a.parent === b.parent && a.type === b.type && a.label === b.label && a.name === b.name && a.status === b.status
+  a.parent === b.parent && a.type === b.type && a.label === b.label && a.name === b.name && a.status === b.status && a.gone === b.gone
 
 export const MAX_AGENTS = 40
 
@@ -178,12 +222,25 @@ export function prune(ledger: Ledger): Ledger {
   return { ...ledger, agents, folded, foldedN: ledger.foldedN + drop.length }
 }
 
-/** Brings the rows in line with the agent list. Hands back the same ledger when nothing changed. */
-export function syncAgents(ledger: Ledger, listed: readonly Sighting[], now: number): Ledger {
-  if (listed.length === 0) return ledger
+/**
+ * Brings the rows in line with a read of the agent list. `listed` is undefined when
+ * the list was not read (a main-loop turn, a call that failed): nothing changes then.
+ *
+ * The engine drops an agent from its list once it is done with it, a teammate as it
+ * ends, so a row can leave the list while it still says `running`. Such a row is
+ * marked (`gone`) at the first read that misses it, and a read `GONE_GRACE` later
+ * that still misses it takes it as ended: it no longer holds the check at
+ * "settling", and it can fold away. A row the list names again loses the mark.
+ *
+ * Hands back the same ledger when nothing changed.
+ */
+export function syncAgents(ledger: Ledger, listed: readonly Sighting[] | undefined, now: number): Ledger {
+  if (listed === undefined) return ledger
   const agents = { ...ledger.agents }
+  const named = new Set<string>()
   let isChanged = false
   for (const sight of listed) {
+    named.add(sight.id)
     const row = agents[sight.id]
     if (row === undefined) {
       agents[sight.id] = newRow(sight, now)
@@ -193,6 +250,16 @@ export function syncAgents(ledger: Ledger, listed: readonly Sighting[], now: num
     const merged = mergeSight(row, sight)
     if (!isSame(row, merged)) {
       agents[sight.id] = merged
+      isChanged = true
+    }
+  }
+  for (const row of Object.values(ledger.agents)) {
+    if (named.has(row.id) || isEnded(row.status)) continue
+    if (row.gone === undefined) {
+      agents[row.id] = { ...row, gone: now }
+      isChanged = true
+    } else if (now - row.gone >= GONE_GRACE) {
+      agents[row.id] = compact({ ...row, status: ENDED, gone: undefined })
       isChanged = true
     }
   }
@@ -229,7 +296,10 @@ export function recordTurn(ledger: Ledger, turn: TurnIn): Ledger {
   if (turn.agentId === undefined) {
     return { ...ledger, main: addTally(ledger.main, turn.usage, usd), models, diag }
   }
-  const win = { agents: ledger.win.agents + (usd ?? 0) }
+  const win: Win = compact({
+    agents: ledger.win.agents + (usd ?? 0),
+    np: usd === undefined ? (ledger.win.np ?? 0) + 1 : ledger.win.np,
+  })
   const row = ledger.agents[turn.agentId]
   const known = row ?? (turn.sight === undefined ? undefined : newRow(turn.sight, turn.now))
   if (known === undefined) {
@@ -276,13 +346,53 @@ export function totalTally(ledger: Ledger): Tally {
   return Object.values(ledger.models).reduce(sumTally, ZERO)
 }
 
-/** Dollars the cache saved against paying the input price for every cached token. Writes are 5-minute. */
+/**
+ * How many turns the price table could not price. Their tokens are counted and their
+ * dollars are in no total, so a total that holds one is drawn as "at least" (`$1.20+`).
+ */
+export function unpriced(ledger: Ledger): number {
+  return totalTally(ledger).np
+}
+
+/**
+ * The session's dollars by the meter's own count: what the engine had spent when the
+ * count began, and what the counted turns added since.
+ */
+export function sessionUsd(ledger: Ledger): number {
+  return (ledger.base ?? 0) + attributed(ledger)
+}
+
+/** A dollar figure, and whether it leaves unpriced turns out (drawn `$1.20+`). */
+export type Spend = { usd: number; isFloor: boolean }
+
+/**
+ * What the status entry and the band show as the session's cost: the engine's total
+ * where it keeps one, else the meter's own count, which is a floor once a turn had no
+ * price. Undefined while there is nothing to show.
+ */
+export function spendOf(ledger: Ledger, live: Live): Spend | undefined {
+  if (live.usd !== undefined) return { usd: live.usd, isFloor: false }
+  const mine = attributed(ledger)
+  const isFloor = unpriced(ledger) > 0
+
+  return mine > 0 || isFloor ? { usd: mine, isFloor } : undefined
+}
+
+/** `$3.42`, or `$3.42+` for a floor. */
+export const spendText = (spend: Spend): string => (spend.isFloor ? fmtUsdAtLeast(spend.usd) : fmtUsd(spend.usd))
+
+/**
+ * Dollars the cache saved against paying the input price for every cached token.
+ * A write counts at the price of its lifetime: one hour, or five minutes.
+ */
 export function cacheNet(ledger: Ledger): number {
   let net = 0
   for (const [model, tally] of Object.entries(ledger.models)) {
     const price = priceFor(model)
     if (price === undefined) continue
-    net += (tally.r * (price.in - price.r) - tally.w * (price.w5 - price.in)) / 1_000_000
+    const hour = tally.w1 ?? 0
+    const writes = (tally.w - hour) * (price.w5 - price.in) + hour * (price.w1 - price.in)
+    net += (tally.r * (price.in - price.r) - writes) / 1_000_000
   }
 
   return net
@@ -369,8 +479,36 @@ const STALE = 30 * 60_000
 const KEEP_EVERY = 5 * 60_000
 
 /**
+ * Holds the readings to `SAMPLE_CAP` by letting one go. The oldest goes once it is more
+ * than an hour behind the newest, where no projection reads it. Else the one that sits
+ * closest between its neighbours goes, never the oldest or the newest: a burst of
+ * readings (agents fanning out) thins, and still spans the minutes a projection needs.
+ */
+function thin(samples: Sample[]): Sample[] {
+  if (samples.length <= SAMPLE_CAP) return samples
+  const oldest = samples[0]
+  const newest = samples[samples.length - 1]
+  if (oldest === undefined || newest === undefined || newest[0] - oldest[0] > HOUR) return samples.slice(1)
+  let drop = 1
+  let tightest = Number.POSITIVE_INFINITY
+  for (let index = 1; index < samples.length - 1; index += 1) {
+    const before = samples[index - 1]
+    const after = samples[index + 1]
+    if (before === undefined || after === undefined) continue
+    const span = after[0] - before[0]
+    if (span < tightest) {
+      tightest = span
+      drop = index
+    }
+  }
+
+  return [...samples.slice(0, drop), ...samples.slice(drop + 1)]
+}
+
+/**
  * Adds a reading. A reading equal to the last one is kept only every five minutes.
  * A reading that fell by a point or more means the window reset: the old readings go.
+ * At most `SAMPLE_CAP` readings are kept (see `thin`).
  */
 export function addSample(samples: readonly Sample[], at: number, pct: number): Sample[] {
   const last = samples[samples.length - 1]
@@ -378,7 +516,7 @@ export function addSample(samples: readonly Sample[], at: number, pct: number): 
   if (pct < last[1] - 1) return [[at, pct]]
   if (pct === last[1] && at - last[0] < KEEP_EVERY) return [...samples]
 
-  return [...samples, [at, pct] as Sample].slice(-SAMPLE_CAP)
+  return thin([...samples, [at, pct]])
 }
 
 export type Verdict = 'learning' | 'idle' | 'ok' | 'full' | 'stale'
@@ -483,6 +621,18 @@ function usedCats(
     .slice(0, 8)
 }
 
+/**
+ * The reset time a reading without one takes over from the reading before it, while
+ * that time is still ahead. A reset that has passed is not kept: it would hold the
+ * window at "reading is old" and show a reset time that is already behind.
+ */
+function carriedReset(old: Limit | undefined, now: number): string | undefined {
+  if (old === undefined) return undefined
+  const ms = resetMs(old)
+
+  return ms !== undefined && ms > now ? old.resetsAt : undefined
+}
+
 export function applyMeasure(live: Live, usage: UsageLike, now: number): Live {
   const context = usage.context
   const found = context.breakdown
@@ -502,7 +652,7 @@ export function applyMeasure(live: Live, usage: UsageLike, now: number): Live {
     const isMoved = old === undefined || s.length !== old.s.length || before?.[1] !== reading.percentUsed
     limits[reading.kind] = compact({
       s,
-      resetsAt: reading.resetsAt ?? old?.resetsAt,
+      resetsAt: reading.resetsAt ?? carriedReset(old, now),
       d: isMoved && before !== undefined ? round1(reading.percentUsed - before[1]) : (old?.d ?? 0),
     })
   }
@@ -519,16 +669,24 @@ export function applyMeasure(live: Live, usage: UsageLike, now: number): Live {
 }
 
 /**
- * Sets the ledger's key, its starting cost, and clears the footer's window. The base is the
- * engine's total less what the ledger already counted: a resume, or a mod enabled mid-session.
+ * Sets the ledger's key and its starting cost. The base is the engine's total less
+ * what the ledger already counted: a resume, or a mod enabled mid-session.
  */
-export function settle(ledger: Ledger, key: number | undefined, engineUsd: number | undefined, isTurnEnd: boolean): Ledger {
+export function settle(ledger: Ledger, key: number | undefined, engineUsd: number | undefined): Ledger {
   let next = ledger
   if (next.key === 0 && key !== undefined && key !== 0) next = { ...next, key }
   if (next.base === null && engineUsd !== undefined) next = { ...next, base: Math.max(0, engineUsd - attributed(next)) }
-  if (isTurnEnd && next.win.agents !== 0) next = { ...next, win: { agents: 0 } }
 
   return next
+}
+
+/**
+ * The main turn ended and its footer is written: the footer's window starts over, and
+ * what agents add from here on belongs to the next turn's footer. A measure does not
+ * end the window: one also fires in the middle of a turn, when a rate-limit window moves.
+ */
+export function endTurn(ledger: Ledger): Ledger {
+  return ledger.win.agents === 0 && ledger.win.np === undefined ? ledger : { ...ledger, win: { agents: 0 } }
 }
 
 export function turnsLeft(ctx: Ctx): number | undefined {
@@ -599,8 +757,11 @@ export function windowChip(kind: string, limit: Limit, now: number): string {
   return `${windowName(kind)} ${fmtPct(state.pct)}${mark}${state.isFilling ? ` ${state.pace}` : ''}`
 }
 
-/** The one-line status entry: `ctx 41% · 5h 62% ▲ full ~16:40 · 7d 18% · $3.42 est.` Undefined while nothing is measured. */
-export function statusLine(live: Live, spend: number | undefined, now: number): string | undefined {
+/**
+ * The one-line status entry: `ctx 41% · 5h 62% ▲ full ~16:40 · 7d 18% · $3.42 est.`
+ * `isFloor` draws the cost as `$3.42+`: some turns had no price. Undefined while nothing is measured.
+ */
+export function statusLine(live: Live, spend: number | undefined, now: number, isFloor = false): string | undefined {
   const parts: string[] = []
   const pct = live.ctx.percent
   if (pct !== undefined) {
@@ -611,7 +772,7 @@ export function statusLine(live: Live, spend: number | undefined, now: number): 
     const limit = live.limits[kind]
     if (limit !== undefined) parts.push(windowChip(kind, limit, now))
   }
-  if (spend !== undefined) parts.push(`${fmtUsd(spend)} est.`)
+  if (spend !== undefined) parts.push(`${spendText({ usd: spend, isFloor })} est.`)
 
   return parts.length === 0 ? undefined : parts.join(' · ')
 }
@@ -622,14 +783,23 @@ export type FooterIn = {
   out: number
   hit: number | undefined
   agentsUsd: number
+  /** True when an agent turn of this window had no price: the agents' dollars are a floor. */
+  isAgentsFloor?: boolean
   session: number
+  /** True when a turn of the session had no price: the session's dollars are a floor. */
+  isSessionFloor?: boolean
 }
 
-/** The line under an answer: `↳ $0.31 turn + $2.00 agents · $3.42 session (est.) · 4.2k out · 94% cached`. */
+/**
+ * The line under an answer: `↳ $0.31 turn + $2.00 agents · $3.42 session (est.) · 4.2k out · 94% cached`.
+ * A floor reads `$3.42+`: at least that much, some turns had no price.
+ */
 export function footerLine(f: FooterIn): string {
   const turn = f.turnUsd === undefined ? 'turn not priced' : `${fmtUsd(f.turnUsd)} turn`
-  const agents = f.agentsUsd >= 0.005 ? ` + ${fmtUsd(f.agentsUsd)} agents` : ''
-  const parts = [`${turn}${agents}`, `${fmtUsd(f.session)} session (est.)`, `${fmtTokens(f.out)} out`]
+  const isAgentsFloor = f.isAgentsFloor === true
+  const agents = f.agentsUsd >= 0.005 || isAgentsFloor ? ` + ${spendText({ usd: f.agentsUsd, isFloor: isAgentsFloor })} agents` : ''
+  const session = spendText({ usd: f.session, isFloor: f.isSessionFloor === true })
+  const parts = [`${turn}${agents}`, `${session} session (est.)`, `${fmtTokens(f.out)} out`]
   if (f.hit !== undefined) parts.push(`${fmtRate(f.hit)} cached`)
 
   return `↳ ${parts.join(' · ')}`
@@ -657,8 +827,32 @@ function crossed(value: number, levels: readonly number[], held: number): { held
 
 export type AlertOut = { toasts: string[]; next: Record<string, number> }
 
-/** The toasts a measure earns, and the alert memory after it. Numbers and times only. */
-export function alertsFor(live: Live, now: number, held: Readonly<Record<string, number>>, costStep: number): AlertOut {
+/**
+ * The cost alert's step in dollars, from the `costAlertUsd` option. Unset takes
+ * `fallback`. 0, a negative number and a number that is no amount (NaN, an infinity)
+ * all mean off, which is 0 here.
+ */
+export function costStepOf(value: unknown, fallback: number): number {
+  if (typeof value !== 'number') return fallback
+
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * The toasts a measure earns, and the alert memory after it. Numbers and times only.
+ *
+ * The cost alert goes by the engine's total, or by the ledger's own count where the
+ * engine keeps none. With no memory of its own yet (a new session, a /clear, a resume,
+ * a mod enabled mid-session) it starts from the level the session stood at when the
+ * ledger began, so a level passed before then is not announced again.
+ */
+export function alertsFor(
+  live: Live,
+  now: number,
+  held: Readonly<Record<string, number>>,
+  costStep: number,
+  ledger: Ledger = emptyLedger(),
+): AlertOut {
   const next: Record<string, number> = { ...held }
   const toasts: string[] = []
   const ctxPct = live.ctx.percent
@@ -690,9 +884,10 @@ export function alertsFor(live: Live, now: number, held: Readonly<Record<string,
       next[`full:${kind}`] = 0
     }
   }
-  if (costStep > 0 && live.usd !== undefined) {
-    const level = Math.floor(live.usd / costStep)
-    const before = held['cost'] ?? 0
+  const spent = live.usd ?? sessionUsd(ledger)
+  if (costStep > 0 && Number.isFinite(spent)) {
+    const level = Math.floor(spent / costStep)
+    const before = held['cost'] ?? Math.floor((ledger.base ?? 0) / costStep)
     next['cost'] = level
     if (level > before) toasts.push(`Usage: session passed est. ${fmtUsd(level * costStep)}.`)
   }
