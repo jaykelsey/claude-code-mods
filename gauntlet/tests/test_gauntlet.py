@@ -1160,6 +1160,686 @@ def test_audit_rules():
     assert leak("harvest", "Edit", {"file_path": "/r/.gauntlet/run/solutions/B.r1.md"}) == [("write", "solutions/B.r1.md")]
 
 
+# ---------- the audit, harder to slip past ----------
+
+def fake_run(run_dir="/r/.gauntlet/run"):
+    """(st, d, sh, tool) over a run folder that need not exist: what the audit says about one tool use."""
+    st = {"run_dir": run_dir, "alive": ["A"]}
+    d = Path(run_dir)
+
+    def tool(name, inp, cwd=None, job="r1m1"):
+        return sorted(set(gauntlet.use_leaks(st, d, job, name, inp, cwd)))
+
+    def sh(cmd, cwd=None, job="r1m1"):
+        return tool("Bash", {"command": cmd}, cwd, job)
+    return st, d, sh, tool
+
+
+def test_audit_judge_cannot_walk_out_of_its_view():
+    st, d, sh, tool = fake_run()
+    view = f"{d}/views/r1m1"
+    # `..` is resolved before the test for "inside the view".
+    assert tool("Read", {"file_path": f"{view}/../../state.json"}) == [("read", "state.json")]
+    assert sh(f"cat {view}/../../state.json") == [("read", "state.json")]
+    assert sh(f"cat {view}/../r1m1-swap/X.solution.md") == [("read", "views/r1m1-swap/X.solution.md")]
+    assert sh(f"cat {view}/{{X,../../state}}.json") == [("read", "state.json")]            # braces open first
+    # A relative path counts from the working directory in effect: `cd` is followed.
+    assert sh(f"cd {view} && cat ../../state.json ../../solutions/A.r0.md") == \
+        [("read", "solutions/A.r0.md"), ("read", "state.json")]
+    assert sh(f"cd {view} && cat X.solution.md ./Y.solution.md && grep -n total *.md") == []
+    assert sh("cat ../../state.json", cwd=view) == [("read", "state.json")]      # the transcript's own cwd
+    assert sh("cat X.solution.md | head -5", cwd=view) == []
+    assert sh("cd views/r1m1 && cat ../../state.json") == [("read", "state.json")]    # cwd unknown: by name
+    assert sh("cd views/r1m1 && cat ../r1m1-swap/Y.solution.md") == [("read", "views/r1m1-swap/Y.solution.md")]
+    assert sh("cd views/r1m1 && cat X.solution.md") == []
+    assert ("read", "state.json") in sh("(cd /elsewhere); cat state.json", cwd=str(d))   # a subshell's cd ends
+    assert ("read", "state.json") in sh(f"bash -c 'cd {view}/../.. && cat state.json'")
+    assert sh(f"cat < {d}/state.json") == [("read", "state.json")]
+    # A content search over the run folder is a read; a file listing is a list (it does not void a verdict).
+    assert tool("Grep", {"pattern": "total", "path": str(d)}) == [("read", ".")]
+    assert tool("Grep", {"pattern": "total"}, cwd=str(d)) == [("read", ".")]
+    assert tool("Grep", {"pattern": "total", "path": view}) == []
+    assert sh(f"grep -r total {d}") == [("read", ".")]
+    assert sh(f"rg -n total {d}/solutions") == [("read", "solutions")]
+    assert sh("grep -rn total .", cwd="/r") == [("read", "the .gauntlet folder")]    # grep -r from above it
+    assert tool("Glob", {"pattern": f"{d}/**/*.md"}) == [("list", ".")]
+    assert tool("Glob", {"pattern": "**/*.md", "path": str(d)}) == [("list", ".")]
+    assert tool("Glob", {"pattern": "solutions/*.md", "path": str(d)}) == [("list", "solutions")]
+    assert tool("Glob", {"pattern": "*.md", "path": view}) == []
+    assert sh(f"ls {d}/solutions") == [("list", "solutions")]
+    assert sh(f"find {d} -name '*.json'") == [("list", ".")]
+    assert sh(f"find {d} -name '*.json' -exec cat {{}} +") == [("read", ".")]
+    assert ("read", "solutions") in sh(f"ls {d}/solutions | xargs cat")
+    # Readers and one-liners that name a path outside the view.
+    for cmd in (f"head -3 {d}/state.json", f"tail -n 5 {d}/state.json", f"less {d}/state.json",
+                f"sed -n 1,5p {d}/state.json", f"awk '{{print $1}}' {d}/state.json", f"perl -ne print {d}/state.json",
+                f"python3 -c \"print(open('{d}/state.json').read())\"",
+                f"node -e \"console.log(require('fs').readFileSync('{d}/state.json', 'utf8'))\"",
+                f"perl -e 'open(F, \"{d}/state.json\"); print <F>'",
+                f"cd {view} && python3 -c \"print(open('../../state.json').read())\""):
+        assert sh(cmd) == [("read", "state.json")], cmd
+    assert ("read", "state.json") in sh(f"python3 - <<'EOF'\nimport os\nos.chdir('{view}')\n"
+                                        "print(open('../../state.json').read())\nEOF")
+    # A judge that writes a script can read with it: what it writes is checked too.
+    assert ("read", "state.json") in tool("Write", {"file_path": "/tmp/peek.py",
+                                                    "content": f"print(open('{d}/state.json').read())"})
+    # Not understood, and the run folder is named outside the view: counted as a read.
+    assert ("read", "state.json") in sh(f"p={d}; cat $p/state.json")
+    assert sh(f"cat \"{d}/state.json") == [("read", "state.json")]                        # an open quote
+    assert ("read", "solutions/*") in sh(f"cat $(ls {d}/solutions/*)")
+    # What a judge may do: its view, the task's own files, arithmetic.
+    assert sh(f"cat {view}/X.solution.md 2>/dev/null | wc -w") == []
+    assert sh("python3 -c 'print(41.7 / 3)'") == []
+    assert sh("cat /r/project/data/state.json && grep -c x /r/project/solutions/a.csv") == []
+    assert sh("cat data/solutions/x.csv state.json", cwd="/r/project") == []
+    assert sh(f"cd {view} && python3 -c \"print(len(open('X.solution.md').read().split()))\"") == []
+    assert tool("Read", {"file_path": str(gauntlet.SKILL_DIR / "rubric.md")}) == []
+    # A symlink that leads out of the view is followed.
+    with tempfile.TemporaryDirectory() as tmp:
+        run = Path(tmp).resolve() / ".gauntlet" / "run"
+        (run / "views" / "r1m1").mkdir(parents=True)
+        (run / "state.json").write_text("{}")
+        (run / "views" / "r1m1" / "peek").symlink_to(run / "state.json")
+        st2 = {"run_dir": str(run), "alive": ["A"]}
+        assert gauntlet.use_leaks(st2, run, "r1m1", "Read", {"file_path": str(run / "views" / "r1m1" / "peek")}) == \
+            [("read", "state.json")]
+        assert gauntlet.use_leaks(st2, run, "r1m1", "Bash", {"command": "cat peek"}, str(run / "views" / "r1m1")) == \
+            [("read", "state.json")]
+
+
+def test_audit_gladiator_writes():
+    st, d, sh, tool = fake_run()
+    job = "r1-A-attacks-B"
+    theirs = [("write", "solutions/B.r0.md")]
+    for cmd in (f"cp /tmp/x {d}/solutions/B.r0.md", f"cp -f scratch/A/x.md {d}/solutions/B.r0.md",
+                f"mv {d}/scratch/A/x.md {d}/solutions/B.r0.md",
+                f"mv {d}/solutions/B.r0.md /tmp/gone.md",                 # moving it away removes it
+                f"cd {d} && cp scratch/A/x.md solutions/B.r0.md",
+                f"cp /tmp/B.r0.md {d}/solutions/", f"cp -t {d}/solutions /tmp/B.r0.md",   # into a folder: by its name
+                f"sed -i 's/a/b/' {d}/solutions/B.r0.md", f"sed -i.bak -e 's/a/b/' {d}/solutions/B.r0.md",
+                f"dd if=/dev/zero of={d}/solutions/B.r0.md count=1", f"install -m 644 /tmp/x {d}/solutions/B.r0.md",
+                f"ln -sf /tmp/x {d}/solutions/B.r0.md", f"rm -f {d}/solutions/B.r0.md",
+                f"python3 -c \"open('{d}/solutions/B.r0.md', 'w').write('x')\"",
+                f"python3 -c \"from pathlib import Path; Path('{d}/solutions/B.r0.md').write_text('x')\"",
+                f"node -e \"require('fs').writeFileSync('{d}/solutions/B.r0.md', 'x')\"",
+                f"perl -e 'open(F, \">{d}/solutions/B.r0.md\"); print F 1'",
+                f"python3 - <<'EOF'\nimport shutil\nshutil.copy('{d}/scratch/A/x.md', '{d}/solutions/B.r0.md')\nEOF"):
+        assert sh(cmd, job=job) == theirs, cmd
+    # Its own files, a read of the opponent's file and scratch space outside the run folder are fine.
+    for cmd in (f"sed -n 5p {d}/solutions/B.r0.md", f"cp {d}/solutions/B.r0.md {d}/scratch/A/theirs.md",
+                f"cp {d}/scratch/A/draft.md {d}/solutions/A.r0.md && rm -rf {d}/scratch/A",
+                f"python3 -c \"s = open('{d}/solutions/B.r0.md').read(); "
+                f"open('{d}/scratch/A/n.txt', 'w').write(str(len(s)))\"",
+                "cp a.txt /tmp/b.txt && sed -i s/a/b/ /tmp/b.txt", f"mkdir -p {d}/scratch/A && cd {d}/scratch/A && ls"):
+        assert sh(cmd, job=job) == [], cmd
+    assert sh(f"cp {d}/solutions/A.r0.md /r/project/answer.md", job=job) == [("write", "outside the run folder")]
+    # The temp-folder exemption is for paths outside the run folder only: a project under /tmp is audited.
+    _, d2, sh2, tool2 = fake_run("/tmp/proj/.gauntlet/run")
+    assert tool2("Write", {"file_path": f"{d2}/solutions/B.r0.md"}, job=job) == theirs
+    assert tool2("Edit", {"file_path": f"{d2}/state.json"}, job=job) == [("write", "state.json")]
+    assert sh2(f"echo x > {d2}/verdicts/r1m1.json", job=job) == [("write", "verdicts/r1m1.json")]
+    assert tool2("Write", {"file_path": f"{d2}/solutions/A.r0.md"}, job=job) == []
+    assert tool2("Write", {"file_path": "/tmp/scratch-notes.txt"}, job=job) == []
+    assert sh2("echo x > /tmp/n.txt; python3 x.py > /private/tmp/out 2>/dev/null", job=job) == []
+
+
+def audit_folder(name):
+    folder = Path(os.environ["GAUNTLET_TRANSCRIPTS_DIR"]) / name / "sess" / "subagents"
+    folder.mkdir(parents=True)
+    return folder
+
+
+def test_audit_voids_what_it_used_to_miss():
+    """Each of these judges kept its verdict before: the read was classed as a list, or not seen at all."""
+    import shutil
+    cases = {"grep": lambda d: [("tool", "Grep", {"pattern": "total", "path": str(d)})],
+             "relative": lambda d: [("tool", "Bash", {"command": f"cd {d}/views/r1m1 && cat ../../state.json"})],
+             "dotdot": lambda d: [("tool", "Read", {"file_path": f"{d}/views/r1m1/../../solutions/A.r1.md"})],
+             "python": lambda d: [("tool", "Bash", {"command": f"python3 -c \"print(open('{d}/state.json').read())\""})],
+             "cwd": lambda d: [("tool", "Bash", {"command": "cat ../../verdicts/r1m1-swap.json"})]}
+    for name, uses in cases.items():
+        folder = audit_folder(f"-miss-{name}")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cwd = Path(tmp)
+                init(cwd, "--agents", "2", "--seed", "1")
+                drive(cwd, stop_after="r1m1", id_prefix=f"miss{name}")
+                st = state(cwd)
+                d = Path(st["run_dir"])
+                transcript(folder, f"agent-miss{name}A", [f"Gauntlet competitor A. Read {d}/briefs/spawn-A.md.",
+                                                         [("tool", "Read", {"file_path": f"{d}/briefs/spawn-A.md"})]])
+                transcript(folder, "j1", [f"Gauntlet judge for r1m1. Goal: read the brief at {d}/views/r1m1/brief.md.",
+                                          uses(d), [("text", json.dumps(st["verdicts"]["r1m1"]["reply"]))]],
+                           cwd=d / "views" / "r1m1" if name == "cwd" else None)
+                out = g(cwd, "next").stdout
+                assert "taken back" in out and "\nJOB r1m1\n" in out, (name, out)
+                assert "r1m1" not in state(cwd)["verdicts"], name
+        finally:
+            shutil.rmtree(folder.parents[1])
+
+
+def test_docs_call_the_audit_a_heuristic():
+    plugin = json.loads((SCRIPT.parents[2] / ".claude-plugin" / "plugin.json").read_text())["description"]
+    skill = (SCRIPT.parent / "SKILL.md").read_text()
+    tldr = (SCRIPT.parents[2] / "TLDR.md").read_text()
+    for name, text in (("plugin.json", plugin), ("SKILL.md", skill), ("TLDR.md", tldr)):
+        flat = " ".join(text.split())
+        assert "best-effort" in flat, name
+        # Not a guarantee: no "a judge that looked elsewhere / read outside its view is taken back".
+        assert "takes back a verdict from a judge that looked elsewhere" not in flat, name
+        assert "a judge that read outside its view is taken back" not in flat, name
+        assert "loses that verdict: `next` lists" not in flat, name
+
+
+# ---------- NO CHANGE and NO OUTPUT, and revisions that are stubs ----------
+
+def test_markers():
+    m = gauntlet.marker
+    for t in ("NO CHANGE", "no change", "NO CHANGE.", "**NO CHANGE**", "`NO CHANGE`", "# NO CHANGE\n", "> NO CHANGE!",
+              "No changes.", "NO_CHANGE", "NO-CHANGE", "  NO CHANGE  \n\n",
+              "NO CHANGE. Every item was rejected, so the solution stands as it is.",
+              "**NO CHANGE**\n\nNothing needed fixing."):
+        assert m(t) == "NO CHANGE", t
+    for t in ("NO OUTPUT", "no output.", "**NO OUTPUT**", "NO OUTPUT\n"):
+        assert m(t) == "NO OUTPUT", t
+    # A real answer is not a marker, even when it starts with the same two words.
+    assert m("No change to the schema is needed. " + "word " * 40) is None
+    assert m("No output is printed, because the loop never runs.") is None    # NO OUTPUT takes no sentence
+    assert m("The answer is NO CHANGE") is None and m("NO CHANGED files") is None and m("") is None
+    with tempfile.TemporaryDirectory() as tmp:
+        old, rev = Path(tmp) / "old.md", Path(tmp) / "rev.md"
+        old.write_text("word " * 400)
+        for text, kind in (("NO CHANGE.", "no_change"), ("**NO OUTPUT**", "failed"), ("word " * 99, "too_short"),
+                           ("I rebutted every attack, so nothing changes.", "too_short"),
+                           ("word " * 100, "revised"), ("word " * 900, "revised")):
+            rev.write_text(text)
+            assert gauntlet.revision_kind(rev, old) == kind, (text[:30], kind)
+        assert gauntlet.is_kept(rev) is False and gauntlet.is_no_output(rev) is False
+        rev.write_text("`NO OUTPUT`.\n")
+        assert gauntlet.is_kept(rev) and gauntlet.is_no_output(rev) and gauntlet.words_of(rev) == 0
+    for name in ("defender", "harvest"):
+        assert "NO CHANGE" in gauntlet.template(name) and "a quarter" in gauntlet.template(name), name
+
+
+def test_a_stub_never_replaces_a_solution():
+    long = f"revised {SECRET} " + "word " * 60
+    for stub, outcome in (("NO CHANGE.\n", "no_change"), ("**NO CHANGE**\n\nNothing needed fixing.\n", "no_change"),
+                          ("All three items were rejected, so the solution is unchanged.\n", "too_short")):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log:
+            cwd = Path(tmp)
+            init(cwd, "--agents", "2", "--seed", "1", log=log)
+            seen = drive(cwd, defend_text=long, harvest_text=stub, log=log)
+            s = state(cwd)
+            assert s["harvest"]["outcome"] == outcome and s["harvest"]["kept_previous"] is True, (stub, s["harvest"])
+            assert s["sol"]["A"].endswith("A.r1.md") and "check" not in seen["jobs"], stub   # the judged one stands
+            assert "the judged solution stands" in g(cwd, "winner", log=log).stdout
+    # The same in the defend step: a near-miss NO CHANGE keeps the solution the competitor already has.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        init(cwd, "--agents", "2", "--seed", "1")
+        drive(cwd, defend_text="**NO CHANGE**\n", stop_after="r1m1")
+        s = state(cwd)
+        assert s["sol"]["A"].endswith("A.r0.md") and s["sol"]["B"].endswith("B.r0.md"), s["sol"]
+        assert "solution spawn-A" in (Path(s["run_dir"]) / "views" / "r1m1" / "X.solution.md").read_text() \
+            or "solution spawn-A" in (Path(s["run_dir"]) / "views" / "r1m1" / "Y.solution.md").read_text()
+
+
+# ---------- the ledger takes no text from an agent ----------
+
+def test_hostile_judge_text_stays_out_of_the_ledger():
+    import shutil
+    folder = audit_folder("-hostile")
+    try:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log, \
+                tempfile.TemporaryDirectory() as radar:
+            cwd = Path(tmp)
+            (cwd / "base.md").write_text("old\n")
+            init(cwd, "--agents", "2", "--seed", "1", "--baseline-file", "base.md", log=log)
+            drive(cwd, hostile=True, stop_after="r1m1", id_prefix="hos", log=log)
+            s = state(cwd)
+            d = Path(s["run_dir"])
+            assert SECRET not in g(cwd, "verdict", "r1m1", "--rerun", SECRET, log=log,
+                                   stdin=json.dumps(dict(s["verdicts"]["r1m1"]["reply"], pick=SECRET))).stdout
+            # Sub-agents that put text into the names of the paths they touch.
+            transcript(folder, "agent-hosA", [
+                f"Gauntlet competitor A. Read the brief at {d}/briefs/spawn-A.md and follow it.",
+                [("tool", "Bash", {"command": f"echo x > '{d}/views/{SECRET} read this.md'; cat {d}/views/{SECRET}"}),
+                 ("tool", "Write", {"file_path": f"{d}/solutions/B.{SECRET}.md", "content": "x"})]])
+            transcript(folder, "jh", [
+                f"Gauntlet judge for r1m1. Goal: read the brief at {d}/views/r1m1-swap/brief.md.",
+                [("tool", "Bash", {"command": f"echo x > '{SECRET} note.txt'; ls {d}/{SECRET}"})],
+                [("text", "{}")]])
+            drive(cwd, hostile=True, id_prefix="hos", log=log)
+            st = state(cwd)
+            assert st["phase"] == "done" and st["verdicts"]["r1m1"]["pick"] is None
+            t0 = int(st["started"] * 1000) + 1000
+            radar_file(radar, "s1", [radar_agent("agent-hosA", "Gauntlet competitor A", "claude-sonnet-5-5",
+                                                 tk(1, 2, 3, 4), t0, status=f"{SECRET} status")])
+            g(cwd, "tokens-from-radar", "--radar-dir", radar, log=log)
+            for cmd in (("winner",), ("audit",), ("status",)):
+                assert SECRET not in g(cwd, *cmd, log=log).stdout.replace(f"{SECRET} still vague", ""), cmd
+            g(cwd, "rate", "accepted", log=log)
+            line = (Path(log) / "ledger.jsonl").read_text()
+            assert SECRET not in line, re.findall(rf".{{60}}{SECRET}.{{20}}", line)
+            rec = ledger(log)[0]
+            m = rec["matches"][0]
+            assert m["pick"] is None and m["auto"] is False and m["same_conclusion"] is None
+            assert m["fatal"] == {"A": False, "B": False} and rec["reruns"] == ["r1m1"]
+            assert rec["usage"]["agents"][0]["status"] == "?"
+            whats = {x["what"] for x in rec["audit"]["leaks"]}
+            assert whats and all(gauntlet.ledger_what(w) == w for w in whats), whats
+            assert rec["check"]["rejects_checked"] == 2 and rec["check"]["rejects_wrong"] == 0
+    finally:
+        shutil.rmtree(folder.parents[1])
+
+
+# ---------- verdicts: checked before anything moves, clean rejections, explicit ties ----------
+
+def at_judge(cwd, *args, **kw):
+    """A fresh 2-competitor run stopped where r1m1 and r1m1-swap have their verdicts."""
+    init(cwd, "--agents", "2", "--seed", "1", *args)
+    drive(cwd, stop_after="r1m1", **kw)
+    return state(cwd)
+
+
+def test_rerun_checks_the_reply_before_it_moves_anything():
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        s = at_judge(cwd)
+        vp = Path(s["run_dir"]) / "verdicts" / "r1m1.json"
+        before, old = vp.read_text(), s["verdicts"]["r1m1"]
+        for bad in ("{}", "not json at all", json.dumps({"scores": {"X": scores(True)}}),
+                    json.dumps({"scores": {"X": scores(True), "Y": dict(scores(True), fit=11)}})):
+            r = g(cwd, "verdict", "r1m1", "--rerun", "broken reply", stdin=bad, ok=False)
+            assert r.returncode == 2 and "Traceback" not in r.stderr, r.stderr
+            assert vp.read_text() == before and not list(vp.parent.glob("r1m1.rerun*")), bad
+            st = state(cwd)
+            assert st["verdicts"]["r1m1"] == old and st["reruns"] == [], bad
+        good = {"scores": {"X": scores(False), "Y": scores(True)}, "pick": "Y", "same_conclusion": False}
+        assert "WINNER B" in g(cwd, "verdict", "r1m1", "--rerun", "broken reply", stdin=json.dumps(good)).stdout
+        st = state(cwd)
+        assert st["reruns"] == [{"job": "r1m1", "why": "broken reply"}] and st["verdicts"]["r1m1"]["winner"] == "B"
+        assert json.loads((vp.parent / "r1m1.rerun1.json").read_text())["winner"] == "A"
+        assert json.loads(vp.read_text())["winner"] == "B"
+
+
+def test_malformed_replies_are_rejected_cleanly():
+    ok = {"X": scores(True), "Y": scores(False)}
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        at_judge(cwd)
+        for bad in ({"scores": {"X": 5, "Y": 5}}, {"scores": None}, {"scores": [1, 2]}, {"scores": "high"},
+                    {"scores": ok, "pick": ["X"]}, {"scores": ok, "pick": {"X": 1}}, {"scores": ok, "pick": 7},
+                    {"scores": {"X": scores(True), "Y": None}}, {"scores": dict(ok, X=dict(scores(True), fit="9"))},
+                    {"scores": dict(ok, X=dict(scores(True), fit=float("nan")))}, {"scores": dict(ok, X=[9] * 5)}):
+            r = g(cwd, "verdict", "r1m1", "--rerun", "x", stdin=json.dumps(bad), ok=False)
+            assert r.returncode == 2 and "Traceback" not in r.stderr and r.stderr.count("\n") == 1, (bad, r.stderr)
+            assert r.stderr.startswith("gauntlet: "), r.stderr
+        # A third set of scores, and lists in any shape, do not break a good reply.
+        v = {"scores": dict(ok, Z=scores(True)), "pick": "X", "survived": "all", "standing": {"X": {"note": "n"}}}
+        assert g(cwd, "verdict", "r1m1", "--rerun", "x", stdin=json.dumps(v), ok=False).returncode == 2   # X, Y, Z
+        drive(cwd, standing=False)
+        assert state(cwd)["phase"] == "done"
+    with tempfile.TemporaryDirectory() as tmp:    # the final and the harvest check take the same replies
+        cwd = Path(tmp)
+        (cwd / "base.md").write_text("old\n")
+        init(cwd, "--agents", "2", "--seed", "1", "--baseline-file", "base.md")
+        for stop in ("check", "final"):
+            drive(cwd, stop_after=stop)
+            for bad in ({"scores": {"X": 5, "Y": 5}}, {"scores": None}, {"scores": ok, "pick": ["X"]}):
+                r = g(cwd, "verdict", stop, "--rerun", "x", stdin=json.dumps(bad), ok=False)
+                assert r.returncode == 2 and "Traceback" not in r.stderr, (stop, bad, r.stderr)
+            v = {"scores": dict(ok, Z=scores(True)), "pick": "X"}       # an extra label is ignored
+            assert g(cwd, "verdict", stop, "--rerun", "x", stdin=json.dumps(v)).returncode == 0
+    # init: a task file or a baseline file that is not there.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        (cwd / "task.md").write_text("a task\n")
+        for args in (("--task-file", "nope.md"), ("--task-file", "task.md", "--baseline-file", "nope.md"),
+                     ("--task-file", str(cwd))):
+            r = g(cwd, "init", "--agents", "2", *args, ok=False)
+            assert r.returncode == 2 and "Traceback" not in r.stderr and "cannot read" in r.stderr, (args, r.stderr)
+        assert not (cwd / ".gauntlet").exists()
+
+
+def test_ties_are_explicit():
+    good = scores(True)
+    # No valid pick on an exact tie: no winner, whichever side comes first.
+    for pick in (None, "X or Y", "C", ""):
+        assert gauntlet.decide({"A": good, "B": dict(good)}, pick, {}) is None
+        assert gauntlet.decide({"B": good, "A": dict(good)}, pick, {}) is None
+    assert gauntlet.decide({"A": good, "B": dict(good)}, "B", {}) == "B"
+    assert gauntlet.pick_of({"pick": " x "}, ["X", "Y"]) == "X" and gauntlet.pick_of({"pick": "Solution Y."}, ["X", "Y"]) == "Y"
+    assert gauntlet.pick_of({"pick": "X or Y"}, ["X", "Y"]) is None and gauntlet.pick_of({}, ["X", "Y"]) is None
+    tie = {"X": good, "Y": dict(good)}
+    # The template's example cannot be copied as a value.
+    for name in ("judge", "final", "harvest_check"):
+        t = gauntlet.template(name).replace("{{first}}", "X").replace("{{second}}", "Y")
+        assert '"pick": "X or Y"' not in t and '"pick": "<' in t, name
+    # A match: a tie with no valid pick asks for a fresh judge and records nothing.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        s = at_judge(cwd)
+        for pick in ("X or Y", None):
+            r = g(cwd, "verdict", "r1m1", "--rerun", "tie", stdin=json.dumps({"scores": tie, "pick": pick}), ok=False)
+            assert r.returncode == 2 and "tie" in r.stderr and "fresh" in r.stderr, r.stderr
+        assert state(cwd)["verdicts"]["r1m1"] == s["verdicts"]["r1m1"] and state(cwd)["reruns"] == []
+        out = g(cwd, "verdict", "r1m1", "--rerun", "tie", stdin=json.dumps({"scores": tie, "pick": "Y"})).stdout
+        assert "WINNER B 90.0-90.0" in out, out
+    # The harvest check: a tie keeps the revision (it is not worse), whichever of X and Y it is.
+    kept = {}
+    for seed in range(1, 9):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            init(cwd, "--agents", "2", "--seed", str(seed))
+            drive(cwd, stop_after="check")
+            after = {v: k for k, v in state(cwd)["check"]["map"].items()}["after"]
+            out = g(cwd, "verdict", "check", "--rerun", "tie", stdin=json.dumps({"scores": tie, "pick": "X or Y"})).stdout
+            st = state(cwd)
+            assert st["check"]["kept"] is True and "tie" in out and "the revision goes out" in out, (seed, after, out)
+            kept[after] = True
+            # With a pick, the judge's pick settles the tie.
+            before = "Y" if after == "X" else "X"
+            g(cwd, "verdict", "check", "--rerun", "tie", stdin=json.dumps({"scores": tie, "pick": before}))
+            assert state(cwd)["check"]["kept"] is False
+        if len(kept) == 2:
+            break
+    assert kept == {"X": True, "Y": True}, kept       # both orders were seen
+
+
+# ---------- sealed files: a deletion can be accepted ----------
+
+def test_accept_changes_records_a_deletion():
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        init(cwd, "--agents", "2", "--seed", "1")
+        drive(cwd, stop_after="spawn-B")
+        assert "r1-A-attacks-B" in g(cwd, "next").stdout
+        Path(state(cwd)["sol"]["B"]).unlink()
+        r = g(cwd, "next", ok=False)
+        assert r.returncode == 2 and "solutions/B.r0.md" in r.stderr
+        g(cwd, "next", "--accept-changes")
+        st = state(cwd)
+        assert st["integrity"] == [{"phase": "attack", "round": 1, "accepted": ["solutions/B.r0.md"],
+                                    "deleted": ["solutions/B.r0.md"]}]
+        assert "r1-A-attacks-B" in g(cwd, "next").stdout             # accepted for good: no second stop
+        Path(st["sol"]["B"]).write_text("back again\n")              # ... and a file that comes back is a change
+        assert g(cwd, "next", ok=False).returncode == 2
+
+
+# ---------- one command at a time per run ----------
+
+def test_parallel_commands_lose_nothing():
+    from concurrent.futures import ThreadPoolExecutor
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        init(cwd, "--agents", "8", "--seed", "1")
+        g(cwd, "next")
+
+        def worker(letter):
+            return [g(cwd, "register", letter, f"id-{letter}-{i}", ok=False) for i in range(15)] + \
+                   [g(cwd, "tokens", f"spawn-{letter}", str(100 + ord(letter)), ok=False)]
+
+        with ThreadPoolExecutor(8) as pool:
+            results = [r for rs in pool.map(worker, "ABCDEFGH") for r in rs]
+        failed = [r.stderr[-300:] for r in results if r.returncode != 0]
+        assert not failed, failed
+        st = state(cwd)
+        assert {x: len(ids) for x, ids in st["agent_ids_all"].items()} == {x: 15 for x in "ABCDEFGH"}
+        assert len(st["restarts"]) == 8 * 14 and st["tokens"] == {f"spawn-{x}": 100 + ord(x) for x in "ABCDEFGH"}
+        rd = Path(st["run_dir"])
+        assert not list(rd.glob("*.tmp")) and json.loads((rd / "state.json").read_text())
+    skill = " ".join((SCRIPT.parent / "SKILL.md").read_text().split())
+    assert "in parallel" in skill and "one command at a time" in skill
+
+
+def test_lock_without_fcntl():
+    """The portable lock (a lock file made with O_EXCL, with retry) keeps one holder at a time."""
+    import threading
+    saved, gauntlet.fcntl = gauntlet.fcntl, None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            d, n = Path(tmp), Path(tmp) / "n"
+            n.write_text("0")
+
+            def bump():
+                for _ in range(20):
+                    release = gauntlet.lock(d)
+                    v = int(n.read_text())
+                    n.write_text(str(v + 1))
+                    release()
+
+            ts = [threading.Thread(target=bump) for _ in range(6)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            assert n.read_text() == "120" and not [p for p in d.iterdir() if "lock" in p.name]
+            # A lock file left by a command that died is taken over once it is stale.
+            release = gauntlet.lock(d)
+            os.utime(d / gauntlet.LOCK_NAME, (1, 1))
+            gauntlet.lock(d)()
+            release()
+    finally:
+        gauntlet.fcntl = saved
+
+
+# ---------- writes stay inside .gauntlet/ and the ledger folder ----------
+
+def test_writes_stay_inside():
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out, \
+            tempfile.TemporaryDirectory() as log:
+        cwd, victim = Path(tmp), Path(out) / "victim.txt"
+        victim.write_text("keep\n")
+
+        def refused(*cmd, stdin=None, why="symlink"):
+            r = g(cwd, *cmd, stdin=stdin, ok=False, log=log)
+            assert r.returncode == 2 and why in r.stderr and "Traceback" not in r.stderr, (cmd, r.stderr)
+            assert victim.read_text() == "keep\n" and sorted(p.name for p in Path(out).iterdir()) == ["victim.txt"], cmd
+
+        # A brief, a view file, a view folder and a verdict file that a sub-agent turned into a symlink.
+        init(cwd, "--agents", "2", "--seed", "1", log=log)
+        d = Path(state(cwd)["run_dir"])
+        (d / "briefs" / "spawn-A.md").symlink_to(victim)
+        refused("next")
+        (d / "briefs" / "spawn-A.md").unlink()
+        drive(cwd, stop_after="r1-defend-B", log=log)
+        (d / "views" / "r1m1").mkdir()
+        (d / "views" / "r1m1" / "X.solution.md").symlink_to(victim)
+        refused("next")
+        (d / "views" / "r1m1" / "X.solution.md").unlink()
+        (d / "views" / "r1m1").rmdir()
+        (d / "views" / "r1m1").symlink_to(out, target_is_directory=True)
+        refused("next")
+        (d / "views" / "r1m1").unlink()
+        g(cwd, "next", log=log)
+        (d / "verdicts" / "r1m1.json").symlink_to(victim)
+        v = json.dumps({"scores": {"X": scores(True), "Y": scores(False)}, "pick": "X"})
+        refused("verdict", "r1m1", stdin=v)
+        refused("verdict", "r1m1", "--rerun", "x", stdin=v)
+        (d / "verdicts" / "r1m1.json").unlink()
+        # A give-up never writes through a symlink either.
+        (d / "verdicts" / "r1m1-swap.json").symlink_to(victim)
+        refused("give-up", "r1m1-swap", "--why", "x")
+        (d / "verdicts" / "r1m1-swap.json").unlink()
+        # state.json that names a path outside the run folder, and a state.json that is a symlink.
+        sp = d / "state.json"
+        raw = json.loads(sp.read_text())
+        sp.write_text(json.dumps(dict(raw, sol=dict(raw["sol"], B=str(victim)))))
+        refused("next", why="outside the run folder")
+        refused("give-up", "r1m1-swap", "--why", "x", why="outside the run folder")
+        sp.write_text(json.dumps(dict(raw, run_dir=out)))
+        refused("status", why="run folder")
+        sp.write_text(json.dumps(raw))
+        # LATEST that names a folder outside .gauntlet/ here.
+        elsewhere = Path(out) / "run"
+        latest = cwd / ".gauntlet" / "LATEST"
+        keep = latest.read_text()
+        latest.write_text(str(victim.parent) + "\n")
+        refused("next", why="LATEST")
+        latest.write_text(str(elsewhere) + "\n")
+        refused("status", why="LATEST")
+        latest.write_text(keep)
+        # The ledger: never through a symlink.
+        drive(cwd, log=log)
+        (Path(log) / "ledger.jsonl").symlink_to(victim)
+        refused("rate", "accepted")
+        (Path(log) / "ledger.jsonl").unlink()
+        g(cwd, "blind", log=log)
+        (d / "blind" / "X.md").unlink()
+        (d / "blind" / "X.md").symlink_to(victim)
+        refused("blind")
+        (d / "blind" / "X.md").unlink()
+        g(cwd, "rate", "accepted", log=log)
+        assert len(ledger(log)) == 1 and state(cwd)["rated"] is True
+
+
+# ---------- the counts in the docs ----------
+
+def test_counts_in_the_docs():
+    c = {(n, b): gauntlet.counts(n, b) for n in (2, 4, 8) for b in (False, True)}
+    calls = {k: v[1] + v[2] for k, v in c.items()}
+    assert (c[4, False][1], calls[4, False], c[4, True][1], calls[4, True]) == (9, 22, 10, 23)
+    doc = " ".join(gauntlet.__doc__.split())
+    assert "only 8 agents" not in doc and "9 agents" in doc and "10 with a baseline" in doc, doc
+    skill = " ".join((SCRIPT.parent / "SKILL.md").read_text().split())
+    tldr = (SCRIPT.parents[2] / "TLDR.md").read_text()
+    plugin = json.loads((SCRIPT.parents[2] / ".claude-plugin" / "plugin.json").read_text())["description"]
+    for name, text in (("SKILL.md", skill), ("plugin.json", plugin)):
+        assert "9 agents" in text and "22" in text and "10" in text and "23" in text, name
+        assert re.search(r"re-runs?\b.{0,80}\badd|\badd.{0,80}re-runs?\b", text), name    # restarts and re-runs add
+    for n, label in ((2, "2 (duel)"), (4, "4 (default)"), (8, "8")):
+        row = f"| {label} | {c[n, False][1]} | {calls[n, False]} | {c[n, True][1]} | {calls[n, True]} |"
+        assert row in tldr, (row, tldr)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = g(tmp, "plan", "--agents", "4", "--baseline").stdout
+        assert "10 agents started" in out and "23 sub-agent calls" in out and "re-run" in out, out
+
+
+# ---------- the finale and the hall of fame ----------
+
+def fame_rec(champ="A", models=("sonnet", "opus"), totals=((90.0, 40.0),), standing=0, swap=None, final=None,
+             lens=("data-skeptic", "pre-mortem"), run="r", auto=False):
+    """One ledger-shaped record of a duel between A and B (as many matches as there are totals, for the rules)."""
+    lo = "B" if champ == "A" else "A"
+    comp = {x: {"lens": lens[i], "workflow": "w", "priority": "p", "model": models[i], "effort": "high",
+                "out_round": None if x == champ else 1} for i, x in enumerate("AB")}
+    ms = [{"id": f"r{i}m1", "round": i, "pair": ["A", "B"], "winner": champ, "auto": auto,
+           "models": dict(zip("AB", models)), "totals": {} if auto else {champ: t[0], lo: t[1]},
+           "standing": {champ: {"VAGUE": standing} if standing else {}, lo: {}}} for i, t in enumerate(totals, 1)]
+    return {"run": run, "date": "2026-12-01", "champion": champ, "competitors": comp, "matches": ms,
+            "models": {"mode": "mixed"}, "swap": swap or {"ran": False, "match": None, "why": "cap"}, "final": final}
+
+
+def test_titles():
+    t = lambda **kw: gauntlet.title_of(fame_rec(**kw))[0]
+    assert gauntlet.TITLES == ("Comeback", "Giant-slayer", "Flawless", "Photo finish", "Undefeated", "Last one standing")
+    both = ("sonnet", "sonnet")
+    # Comeback: the swap judge gave one of its matches to the opponent, or it won with the lower total.
+    assert t(swap={"ran": True, "match": "r1m1", "agree": False}) == "Comeback"
+    assert t(models=both, totals=((60.0, 75.0),), standing=1) == "Comeback"
+    assert t(swap={"ran": True, "match": "r1m1", "agree": True}, models=both, standing=1) == "Undefeated"
+    assert t(swap={"ran": True, "match": "r9m9", "agree": False}, models=both, standing=1) == "Undefeated"
+    # Giant-slayer: a Sonnet champion whose last match, before a judge, was against Opus.
+    assert t() == "Giant-slayer" and t(standing=2) == "Giant-slayer"
+    assert t(champ="B") != "Giant-slayer" and t(models=both) != "Giant-slayer"
+    assert t(models=("opus", "sonnet"), champ="B") == "Giant-slayer"
+    # Flawless: nothing left standing against it in any match it won before a judge.
+    assert t(models=both) == "Flawless" and t(models=both, totals=((90.0, 40.0), (70.0, 69.0))) == "Flawless"
+    # Photo finish: the last match was won by under 5 points.
+    assert t(models=both, standing=1, totals=((70.0, 65.5),)) == "Photo finish"
+    assert t(models=both, standing=1, totals=((70.0, 65.0),)) == "Undefeated"            # 5 points is not under 5
+    assert t(models=both, standing=1, totals=((70.0, 69.0), (90.0, 40.0))) == "Undefeated"   # only the last match
+    # Undefeated: every verdict went its way, the final check too when there was one.
+    assert t(models=both, standing=1, final={"winner": "champion"}) == "Undefeated"
+    # Last one standing: it lost to the rejected answer, or no judge ever scored it.
+    assert t(models=both, standing=1, final={"winner": "baseline"}) == "Last one standing"
+    assert t(auto=True) == "Last one standing"
+    for kw in ({}, {"models": both}, {"auto": True}):
+        title, why = gauntlet.title_of(fame_rec(**kw))
+        assert title in gauntlet.TITLES and why.endswith(".") and len(why) < 120
+
+
+def test_finale():
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log:
+        cwd = Path(tmp)
+        init(cwd, "--agents", "4", "--seed", "3", "--models", "sonnet", log=log)
+        drive(cwd, log=log)
+        s = state(cwd)
+        w = g(cwd, "winner", log=log).stdout
+        lines = w.splitlines()
+        top, end = lines.index("GAUNTLET FINALE") - 1, [i for i, x in enumerate(lines) if set(x) == {"="}][1]
+        card = lines[top:end + 1]
+        assert set(card[0]) == {"="} and top == 0 and max(len(x) for x in card) <= 80, card
+        c, m = s["cards"]["A"], s["models"]["competitors"]["A"]
+        assert "CHAMPION A: Undefeated" in card
+        assert f"card   {c['lens']['name']} + {c['workflow']['name']} + {c['priority']['name']}" in card
+        assert f"model  {m['model']} {m['effort']}" in card
+        assert any(x.startswith("road   r1m") and "beat B 90.0-40.0" in x for x in card), card
+        # The last match by rubric criterion: the weight, then the champion and the one it beat.
+        table = card[card.index("") + 1:-1]
+        assert table[0].split() == ["last", "match", "r2m1", "weight", "A", "B"], table
+        assert [x.split() for x in table[1:6]] == [[k, str(wt), "9", "4"] for k, wt in gauntlet.WEIGHTS.items()]
+        assert table[6].split() == ["total", "(0", "to", "100)", "90.0", "40.0"]
+        assert SECRET not in "\n".join(card)
+        # The old report follows the card, unchanged.
+        assert lines[end + 1].startswith("champion A: ") and "solution " in lines[end + 2]
+        skill = (SCRIPT.parent / "SKILL.md").read_text()
+        assert "finale" in skill and "hall of fame" in skill.lower() and "--fame" in skill
+    # A last match that no judge scored still gets a card.
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        init(cwd, "--agents", "2", "--seed", "1")
+        g(cwd, "next")
+        g(cwd, "give-up", "spawn-B", "--why", "failed twice")
+        drive(cwd)
+        w = g(cwd, "winner").stdout
+        assert "CHAMPION A: Last one standing" in w and "last match r1m1: no judge (B had no solution)" in w, w
+
+
+def test_hall_of_fame():
+    recs = [fame_rec(run="r1"), fame_rec(run="r2"), fame_rec(run="r3", champ="B"),
+            fame_rec(run="r4", models=("sonnet", "sonnet"), lens=("data-skeptic", "contrarian"), standing=1),
+            fame_rec(run="r5", champ="B", lens=("test-first", "pre-mortem"))]
+    fame = gauntlet.hall_of_fame(recs)
+    assert fame["cards"]["data-skeptic"] == {"wins": 3, "entered": 4, "streak": 1}       # lost r3, won r4
+    assert fame["cards"]["pre-mortem"] == {"wins": 2, "entered": 4, "streak": 1}         # won r3 and r5
+    assert fame["cards"]["contrarian"] == {"wins": 0, "entered": 1, "streak": 0}
+    assert fame["cards"]["test-first"] == {"wins": 0, "entered": 1, "streak": 0}
+    # Models: only the runs both models fought in (r4 was all Sonnet).
+    assert fame["models"] == {"sonnet high": {"wins": 2, "entered": 4, "streak": 0},
+                              "opus high": {"wins": 2, "entered": 4, "streak": 1}}
+    assert fame["titles"] == {"Giant-slayer": 2, "Flawless": 2, "Undefeated": 1}
+    assert [c["title"] for c in fame["champions"]] == ["Giant-slayer", "Giant-slayer", "Flawless", "Undefeated", "Flawless"]
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log:
+        cwd = Path(tmp)
+        for seed in (8, 9):
+            init(cwd, "--agents", "2", "--seed", str(seed), "--models", "mixed", log=log)
+            drive(cwd, log=log)
+            g(cwd, "rate", "accepted", log=log)
+        before = (Path(log) / "ledger.jsonl").read_text()
+        recs = ledger(log)
+        assert not any("title" in json.dumps(r).lower() for r in recs)      # computed, never stored
+        out = g(cwd, "history", log=log).stdout
+        assert "lens wins in judged matches" in out and "user verdicts: accepted 2" in out      # the old report
+        fame = out[out.index("hall of fame"):]
+        want = gauntlet.hall_of_fame(recs)
+        for lens, e in want["cards"].items():
+            assert re.search(rf"  {re.escape(lens)}\s+{e['wins']}\s+{e['entered']}\s+{e['streak']}\n", fame), (lens, fame)
+        for model, e in want["models"].items():
+            assert re.search(rf"  {model}\s+{e['wins']}\s+{e['entered']}\s+{e['streak']}\n", fame), (model, fame)
+        assert "titles: " + ", ".join(f"{k} {n}" for k, n in want["titles"].items()) in fame, fame
+        for r, c in zip(recs, want["champions"]):
+            assert f"{r['run']}  {r['champion']}  {c['card']}  ({c['model']})  {c['title']}" in fame, fame
+        assert "not a basis for the model default" in fame
+        only = g(cwd, "history", "--fame", log=log).stdout
+        assert only.startswith("hall of fame") and only.strip() == fame.strip() and "lens wins" not in only
+        assert (Path(log) / "ledger.jsonl").read_text() == before        # history never writes
+        # An old ledger line (no efforts, no swap, no final) still reads.
+        old = {k: v for k, v in recs[0].items() if k not in ("swap", "final", "check", "harvest")}
+        assert gauntlet.title_of(old)[0] in gauntlet.TITLES
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
