@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
-import type { MockClock, Mounted } from 'claude-code/testing'
+import type { Engine, MockClock, Mounted } from 'claude-code/testing'
 import type {
   AgentInfo,
   AgentSpawnInput,
@@ -165,6 +165,8 @@ type World = {
   sessionId: string
   /** How many times the mod asked for `$.agent.list()`: once per timer tick. */
   listCalls: number
+  /** Every clip the mod asked to play. */
+  sounds: unknown[]
 }
 
 /** The home folder the stand-in engine reports, and the live folder and own file under it. */
@@ -188,6 +190,8 @@ type EngineHooks = {
   whileAsked?: () => Promise<void>
   /** Runs inside the engine's tool call, once it is allowed. */
   duringToolCall?: (call: { tool: string; tool_use_id?: string }) => Promise<void>
+  /** No clip can play: `$.audio.play` rejects, as where the clip's file is missing. */
+  hasNoPlayer?: boolean
 }
 
 /** What stands for the engine beneath the plugin: it answers each event the mod hooks. */
@@ -206,6 +210,7 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
     fsCalls: [],
     sessionId: 's1',
     listCalls: 0,
+    sounds: [],
   }
   let spawned = 0
   on('agent.spawn', async (_$, e) => {
@@ -271,6 +276,12 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
       }))
 
     return { value: entries }
+  })
+  on('audio.play', (_$, e) => {
+    world.sounds.push(e.clip)
+    if (hooks.hasNoPlayer === true) throw new Error('no player')
+
+    return { value: undefined }
   })
   on('ui.blit', (_$, e) => {
     world.blits.push(e as World['blits'][number])
@@ -759,6 +770,57 @@ describe('rows', () => {
     await world.clock.advance(12_000)
     expect((await alt()).startsWith('Office: ')).toBe(true)
     await ui.unmount()
+  })
+
+  /** A gauntlet from its first agent to `seconds` after the Lead's closing step (or, with none, after its agent ended). */
+  const gauntletRun = async ($: Engine, world: World, seconds: number, isClosed = true): Promise<void> => {
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await world.clock.settle()
+    await $.agent.spawn(spawnInput({ subagentType: 'delegate:builder', description: 'Gauntlet competitor A', prompt: 'Go.', tool_use_id: 'tu-g1' }))
+    await world.clock.advance(1100)
+    await $.turn.complete({ answer: 'DONE', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer', agentId: 'a1' })
+    if (isClosed) {
+      await run($.turn.step(stepOf({ index: 1 })))
+      await $.tool.call({ tool: 'Bash', command: 'python3 /s/gauntlet.py winner' } as never)
+    }
+    await world.clock.advance(seconds * 1000)
+  }
+
+  test('sounds on: the fanfare plays once, as the colosseum turns back into the studio after the closing step', { options: { sounds: 'on' } }, async ($, on) => {
+    const world = engine(on)
+    await gauntletRun($, world, 6)
+    // The colosseum still holds: nothing yet.
+    expect(world.sounds).toEqual([])
+    await world.clock.advance(4000)
+    expect(world.sounds).toEqual([{ asset: 'sounds/champion.wav' }])
+    // Once: not again while the studio stays, nor for a `winner` read again later.
+    await $.tool.call({ tool: 'Bash', command: 'python3 /s/gauntlet.py winner' } as never)
+    await world.clock.advance(20_000)
+    expect(world.sounds).toHaveLength(1)
+  })
+
+  test('sounds on: a gauntlet that only goes quiet, with no closing step, ends with no fanfare', { options: { sounds: 'on' } }, async ($, on) => {
+    const world = engine(on)
+    await gauntletRun($, world, 200, false)
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'desktop', component: 'Pane', requestId: 'agents', props: { ...PANE, bodyColumns: 112 } })
+    expect(String((await ui.find({ type: 'Svg' }))?.props.alt).startsWith('Office: ')).toBe(true)
+    await ui.unmount()
+    expect(world.sounds).toEqual([])
+  })
+
+  test('sounds off, as it is unless turned on: no clip is ever played', async ($, on) => {
+    const world = engine(on)
+    await gauntletRun($, world, 12)
+    expect(world.sounds).toEqual([])
+  })
+
+  test('a clip that cannot play breaks nothing: the tick goes on', { options: { sounds: 'on' } }, async ($, on) => {
+    const world = engine(on, TEXT_STEP, { hasNoPlayer: true })
+    await gauntletRun($, world, 12)
+    expect(world.sounds).toHaveLength(1)
+    const before = world.listCalls
+    await world.clock.advance(3000)
+    expect(world.listCalls - before).toBe(3)
   })
 
   test('teamOf gives repeated roles sibling variants by start order, and leaves a lone role the named character', () => {
@@ -3171,8 +3233,11 @@ describe('other sessions', () => {
     expect(programOf('export API_KEY=sk-live-123')).toBe('export')
     expect(programOf('  git   status ')).toBe('git')
     expect(programOf('./scripts/run-tests.sh --all')).toBe('run-tests.sh')
-    // Anything that is no plain name gives nothing: a lone assignment, a value cut mid-quote, a substitution.
-    for (const none of ['API_KEY=sk-live-123', 'TOKEN="sk live 123…', 'TOKEN=$(cat ~/.secret) curl x', '(cd /x && make)', '"sk-live-123"', '']) expect(programOf(none)).toBe('')
+    expect(programOf('~/bin/deploy now')).toBe('deploy')
+    // Anything that is no plain name gives nothing: a lone assignment, a value cut mid-quote, a substitution, a quoted path.
+    for (const none of ['API_KEY=sk-live-123', 'TOKEN="sk live 123…', 'TOKEN=$(cat ~/.secret) curl x', '(cd /x && make)', '"sk-live-123"', '"/Apps/My Secret Project/run" x', '$HOME/bin/x', 'dir/', '']) {
+      expect(programOf(none)).toBe('')
+    }
     expect(isSaidCall({ tool: 'Bash', command: 'git status', description: 'Show status' })).toBe(true)
     expect(isSaidCall({ tool: 'Bash', command: 'git status', description: '  ' })).toBe(false)
     expect(isSaidCall({ tool: 'Agent', description: 'Find the loader' })).toBe(false)
@@ -3183,6 +3248,9 @@ describe('other sessions', () => {
     expect(liveDetail('WebSearch', 'acme merger rumour')).toBe('')
     expect(liveDetail('Read', 'notes.md')).toBe('notes.md')
     expect(liveDetail('WebFetch', 'example.com')).toBe('example.com')
+    expect(liveDetail('WebFetch', 'localhost:8080')).toBe('localhost:8080')
+    // An address that did not parse shows on the card as typed: it can hold a key, so it stays here.
+    expect(liveDetail('WebFetch', 'example.com/v1?token=sk-live-123')).toBe('')
     expect(liveDetail('MCP', 'github · get_issue')).toBe('github · get_issue')
     expect(liveDetail('Edit', undefined)).toBe('')
     // The Lead and a subagent alike, in `call`, `trail` and `doing`.

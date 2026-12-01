@@ -245,8 +245,9 @@ export type ViewPrefs = {
 
 /**
  * One tool call as another session shows it: the tool's name and, in 60 characters at most, a file's
- * base name, a host, a skill or an MCP tool; for Bash the call's own description, else only the
- * program's name; for Grep and a web search nothing. Never a command line, a pattern or a query.
+ * base name, a glob, a host, a skill, an MCP tool or an Agent call's description; for Bash the call's
+ * own description, else only the program's name; for Grep and a web search nothing. Never a command
+ * line, a search pattern or a query.
  */
 export type LiveCall = { tool: string; detail?: string }
 

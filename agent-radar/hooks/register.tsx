@@ -72,6 +72,8 @@ const OFFICE_MAX_COLUMNS = 224
 const DEFAULT_WINDOW = 200_000
 const VIEW_KEY = 'view'
 const ROUTER_KEY = 'router'
+/** The clip the `sounds` option plays, a file of the mod's own: `sounds/make_sounds.py` writes it. */
+const FANFARE_CLIP = 'sounds/champion.wav'
 const LAYOUTS: readonly ViewPrefs['layout'][] = ['both', 'office', 'cards']
 const FINISHED_SHOWN = 6
 const MAX_ROWS = 40
@@ -325,12 +327,12 @@ export const isSaidCall = (call: CallLike): boolean => call.tool === 'Bash' && o
 
 const SUDO = /^sudo\s+(?:-[ugCDhpRrTtU]\s+\S+\s+|-\S+\s+)*/
 const ASSIGNMENT = /^[A-Za-z_]\w*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'$`()])*(?:\s+|$)/
-const PROGRAM = /^[\w.+-]+$/
+const PROGRAM = /^(?:[\w.+~-]*\/)*[\w.+-]+$/
 
 /**
  * The program a shell command runs, by name alone: its first word after any `cd <folder> &&`,
  * `NAME=value` assignments and `sudo`, less its folder. Nothing else of the command: its arguments
- * can hold a token or a password. '' when that word is no plain name.
+ * can hold a token or a password. '' when that word is no plain name or path (a quote, a `$`, a bracket).
  */
 export function programOf(command: string): string {
   let rest = withoutCd(oneLine(command))
@@ -339,8 +341,8 @@ export function programOf(command: string): string {
     rest = rest.slice(lead[0].length)
     lead = SUDO.exec(rest) ?? ASSIGNMENT.exec(rest)
   }
-  const name = base(rest.split(' ')[0] ?? '')
-  return PROGRAM.test(name) ? clip(name, LIVE_TEXT) : ''
+  const word = rest.split(' ')[0] ?? ''
+  return PROGRAM.test(word) ? clip(base(word), LIVE_TEXT) : ''
 }
 
 const isEnded = (status: AgentStatus): boolean =>
@@ -1887,13 +1889,15 @@ function endWord(status: AgentStatus): string {
 
 /**
  * What of a call's short argument goes into the file, and so to disk and to the other sessions: the
- * one place that decides. A file's base name, a host, a skill, an MCP tool: as the card has it. Of a
- * Bash call its own description when it gave one (`isSaid`), else the program's name alone: a command
- * line can hold a token or a password. Of a Grep or a web search nothing: a pattern or a query can be
- * anything the person holds.
+ * one place that decides. A file's base name, a glob, a skill, an MCP tool, an Agent call's own
+ * description: as the card has it. Of a Bash call its own description when it gave one (`isSaid`),
+ * else the program's name alone: a command line can hold a token or a password. Of a Grep or a web
+ * search nothing: a pattern or a query can be a key or a name. Of a fetch its host, and nothing
+ * where the card fell back to the address itself.
  */
 export function liveDetail(tool: string, detail: string | undefined, isSaid?: boolean): string {
   if (detail === undefined || tool === 'Grep' || tool === 'WebSearch') return ''
+  if (tool === 'WebFetch') return /^[\w.:[\]-]+$/.test(detail) ? detail : ''
   return tool === 'Bash' && isSaid !== true ? programOf(detail) : detail
 }
 
@@ -3053,8 +3057,19 @@ export function isSettling(row: AgentRow, now: number): boolean {
   return now - Math.max(row.startedAt, row.endedAt ?? row.startedAt) < SETTLE_MS
 }
 
+/**
+ * The champion's fanfare (the `sounds` option): the colosseum just turned back into the studio. It
+ * plays only after the gauntlet's closing step, not after a run that just went quiet. Nothing waits
+ * for the clip, and one that cannot play (a terminal with no player) is no error.
+ */
+async function playFanfare($: EngineInterface): Promise<void> {
+  const closedAt = (await read($, main)).gauntletDoneAt
+  if (closedAt === undefined || closedAt < (await newestGauntletStart($))) return
+  void $.audio.play({ asset: FANFARE_CLIP }).catch(() => undefined)
+}
+
 /** One timer tick: bring the rows in line with the session's agents, and move the clock. */
-async function tick($: EngineInterface): Promise<void> {
+async function tick($: EngineInterface, hasSounds = false): Promise<void> {
   try {
     const now = await $.clock.now()
     const listed = await $.agent.list()
@@ -3066,6 +3081,7 @@ async function tick($: EngineInterface): Promise<void> {
     const wasArena = arenaWas
     arenaWas = isArena
     if (rows.some(row => isSettling(row, now)) || isArena || wasArena) await commitNow($, () => now)
+    if (hasSounds && wasArena && !isArena) await playFanfare($)
   } catch {
     // The next tick tries again.
   }
@@ -3339,7 +3355,9 @@ async function startLive($: EngineInterface, memory: LiveMemory): Promise<void> 
 // The mod
 // ---------------------------------------------------------------------------
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  // The `sounds` option: off unless the person turned it on.
+  const hasSounds = options.sounds === 'on'
   // Nothing here needs to outlive a reload: session.start fires again and refills it.
   let matchers: SkillMatcher[] = []
   let isLoadingNames = false
@@ -3402,7 +3420,7 @@ export const register: Register = on => {
     })
     await guard(() => {
       const ticks = $.clock.every(1000, () => {
-        void tick($)
+        void tick($, hasSounds)
       })
       timers.push(ticks)
     })
