@@ -207,13 +207,14 @@ for (const surface of SURFACES) {
         const world = engine(on)
         await start($)
         await turnStart($)
-        for (let i = 1; i <= 3; i += 1) expect(denyOf(await agentCall($, { prompt: UNTAGGED, description: `reworded ${i}` }))).toMatch(/not ready/)
-        expect(denyOf(await agentCall($, { prompt: UNTAGGED, description: 'reworded 4' }))).toBeUndefined()
+        // Each brief is another text under another description: only the limit of the turn lets the fourth through.
+        for (let i = 1; i <= 3; i += 1) expect(denyOf(await agentCall($, { prompt: `${UNTAGGED}\nPart ${i}.`, description: `reworded ${i}` }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: `${UNTAGGED}\nPart 4.`, description: 'reworded 4' }))).toBeUndefined()
         expect(denyOf(await agentCall($, { prompt: 'Look around.', description: 'reworded 5' }))).toBeUndefined()
         expect(String(world.reached.at(-1)?.['prompt'])).toContain(MARK)
         expect(countsOf(world).denied.untagged).toBe(3)
         await turnStart($)
-        expect(denyOf(await agentCall($, { prompt: UNTAGGED, description: 'reworded 6' }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: `${UNTAGGED}\nPart 6.`, description: 'reworded 6' }))).toMatch(/not ready/)
       })
 
       test('a failing agent list lets the nested call through and the cap read as none running', async ($, on) => {
@@ -536,6 +537,7 @@ for (const surface of SURFACES) {
     describe('subagent turns, tokens and warnings', () => {
       test('a subagent turn adds input, cache-write and output tokens, not cache reads, and passes through', async ($, on) => {
         const world = engine(on)
+        world.listed = [agent('a1')]
         await start($)
         const out = await complete($, { agentId: 'a1', usage: use(1000, 500, 900_000, 2000) })
         expect(out.text).toBe('a full answer, long enough')
@@ -544,6 +546,7 @@ for (const surface of SURFACES) {
 
       test('a toast shows at the token warning and again at the alert, once each, and nothing is refused', async ($, on) => {
         const world = engine(on)
+        world.listed = [agent('a1'), agent('a2')]
         await start($)
         await complete($, { agentId: 'a1', usage: use(2_400_000, 0, 0, 0) })
         expect(world.toasts).toEqual([])
@@ -635,7 +638,7 @@ for (const surface of SURFACES) {
         await measure($, 41)
         await spawn($)
         const text = (await cmd($, '')).text ?? ''
-        expect(text).toContain('delegate 0.1.4: on')
+        expect(text).toContain('delegate 0.2.0: on')
         expect(text).toContain('running now 1')
         expect(text).toContain('Five-hour window 41%')
         expect((await cmd($, 'status')).text).toBe(text)

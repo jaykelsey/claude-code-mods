@@ -156,7 +156,7 @@ describe('parallel events', () => {
   test('twenty Agent calls at once lose no count', async ($, on) => {
     const world = engine(on)
     await start($)
-    await Promise.all(Array.from({ length: 20 }, (_, i) => agentCall($, { prompt: UNTAGGED, description: `task ${i}` })))
+    await Promise.all(Array.from({ length: 20 }, (_, i) => agentCall($, { prompt: `${UNTAGGED}\nPart ${i}.`, description: `task ${i}` })))
     const c = countsOf(world)
     expect([c.checked, c.denied.untagged, c.tag]).toEqual([20, 20, 0])
     expect(world.state['seen']).toHaveLength(20)
@@ -175,6 +175,7 @@ describe('parallel events', () => {
 
   test('reads and subagent turns at once add up', async ($, on) => {
     const world = engine(on)
+    world.listed = Array.from({ length: 10 }, (_, i) => agent(`a${i}`))
     await start($)
     await Promise.all([
       ...Array.from({ length: 10 }, (_, i) => complete($, { agentId: `a${i}`, usage: use(100, 10, 5, 20) })),
@@ -187,6 +188,7 @@ describe('parallel events', () => {
 describe('hostile inputs', () => {
   test('odd readings and odd turns never throw and never write a bad number', async ($, on) => {
     const world = engine(on)
+    world.listed = [agent('a1')]
     await start($)
     for (const five of [150, -5, Number.NaN, Number.POSITIVE_INFINITY, 0, 79.999, 80, 92, 92.0001]) await measure($, five)
     await complete($, { agentId: 'a1', usage: use(Number.NaN, -4, undefined as never, Number.POSITIVE_INFINITY) })

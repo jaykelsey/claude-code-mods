@@ -656,18 +656,19 @@ const STORE_PREFIX = 'score:'
 export const storeKey = (key: number): string => `${STORE_PREFIX}${key}`
 
 /**
- * The sessions the store knows, as their keys, newest first. This session's key is among
- * them whether it is stored yet or not, so that "the newest 30" always has room for it.
+ * The sessions the store knows, as their keys: this session's first, whether it is stored
+ * yet or not, then the others, newest first. The first KEEP_SESSIONS of them are the ones
+ * kept, so this session is never the one that is dropped.
  */
 export function sessionKeys(storeKeys: readonly string[], mine: number): number[] {
   const keys = new Set<number>()
   for (const one of storeKeys) {
     const key = one.startsWith(STORE_PREFIX) ? Number(one.slice(STORE_PREFIX.length)) : Number.NaN
-    if (Number.isFinite(key) && key > 0) keys.add(key)
+    if (Number.isFinite(key) && key > 0 && key !== mine) keys.add(key)
   }
-  if (mine > 0) keys.add(mine)
+  const others = [...keys].sort((x, y) => y - x)
 
-  return [...keys].sort((a, b) => b - a)
+  return mine > 0 ? [mine, ...others] : others
 }
 
 /**

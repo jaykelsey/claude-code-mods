@@ -16,35 +16,47 @@
 // Order with agent-radar: the content of an Agent call is rewritten here, in `tool.call`,
 // which runs before `agent.spawn`. The `agent.spawn` hook below only counts and denies, and
 // passes the event on unchanged, so the two mods can never rewrite the same field.
+//
+// Whose turn: the host raises `turn.start`, `turn.step`, `turn.complete` and `tool.call` for a
+// subagent's and a teammate's loop too, with its `agentId`. What this mod keeps for a turn is
+// the main turn's, so each of those hooks tells the two apart first.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Control, Counts, Gate, Seen } from '../types'
 import {
-  AGENT_NOTE,
   EMPTY_NOTE,
+  KEEP_SESSIONS,
   POLICY_SECTION_ID,
-  POLICY_TEXT,
+  agentNote,
   capCheck,
   configOf,
   countDeny,
   countShape,
+  countsFor,
   emptyCounts,
   emptyGate,
+  endedBlank,
   fillControl,
   fillCounts,
   fillGate,
   fillSeen,
   gateAfter,
-  isEmptyAnswer,
+  gateWith,
+  isCounted,
+  isLive,
   judgeSpawn,
   nudgeText,
   parseArgs,
+  policyText,
   remember,
   runAfter,
   scoreText,
+  sessionKeys,
   statusText,
+  storeKey,
+  streakOf,
   sumCounts,
   tokensOf,
 } from './policy'
@@ -59,13 +71,16 @@ const control = atom({ plugin: 'delegate', key: 'control' } as const, { on: true
 const TOGETHER_MS = 3000
 /** After this many refused briefs in one turn, the check lets the rest through. */
 const BRIEF_DENY_LIMIT = 3
-/** How many sessions' counts the store keeps. */
-const KEEP_SESSIONS = 30
-const STORE_PREFIX = 'score:'
+/** How many ids of set-aside agents are remembered. */
+const ASIDE_KEEP = 500
 
-/** What one main turn has done so far. Lives in the module: a reload in the middle of a turn only loses it. */
-type TurnMemo = { run: number; agents: number; stamps: number[]; nudged: boolean; trigger: boolean; briefDenies: number }
-const freshTurn = (): TurnMemo => ({ run: 0, agents: 0, stamps: [], nudged: false, trigger: false, briefDenies: 0 })
+/**
+ * What one main turn has done so far. Lives in the module: a reload in the middle of a turn only loses it.
+ * `agents` is every agent started while the turn ran (the turn cap); `own` is the ones the main loop
+ * itself started, with their `stamps` (the nudge and the score: what a subagent starts is not the main model's choice).
+ */
+type TurnMemo = { run: number; agents: number; own: number; stamps: number[]; nudged: boolean; trigger: boolean; briefDenies: number }
+const freshTurn = (): TurnMemo => ({ run: 0, agents: 0, own: 0, stamps: [], nudged: false, trigger: false, briefDenies: 0 })
 
 let turnNow: TurnMemo = freshTurn()
 /** Agents past the cap check whose start has not answered yet. A burst of starts claims its places here before any of them awaits. */
@@ -75,6 +90,12 @@ let sessionSpawns = -1
 /** Notes for the model, sent before its next request. Fixed text only. */
 let pending: string[] = []
 let isOn = true
+/**
+ * Ids of agents the caps leave out, as the spawn hook saw them start: forks, teammates and
+ * workflow agents. The agent list is read with these taken out, so that "running" and
+ * "a subagent" mean the same agents everywhere, whatever the list names.
+ */
+const aside = new Set<string>()
 
 /** Runs work that must never break the call it rides on. */
 async function guard(work: () => unknown): Promise<void> {
@@ -83,6 +104,11 @@ async function guard(work: () => unknown): Promise<void> {
   } catch {
     // A failed count costs a number, never a turn.
   }
+}
+
+function setAside(id: string): void {
+  aside.add(id)
+  if (aside.size > ASIDE_KEEP) aside.delete(aside.values().next().value as string)
 }
 
 async function commitCounts($: EngineInterface, fn: (value: Counts) => Counts): Promise<void> {
@@ -117,12 +143,16 @@ async function controlNow($: EngineInterface): Promise<Control> {
   return fillControl(await read($, control))
 }
 
-/** Agents that run now, not counting teammates. A failed read counts as none: the cap fails open. */
+/**
+ * Agents that run now, of the kind the caps hold: no fork, no teammate, no workflow agent.
+ * These are the agents the spawn check counts, so an agent it lets through uncounted never
+ * takes a place here. A failed read counts as none: the cap fails open.
+ */
 async function liveAgents($: EngineInterface): Promise<number> {
   try {
     const rows = await $.agent.list()
 
-    return rows.filter(row => row.teammateId === undefined && (row.status === 'running' || row.status === 'pending')).length
+    return rows.filter(row => isLive(row) && !aside.has(row.id)).length
   } catch {
     return 0
   }
@@ -139,18 +169,79 @@ async function callerType($: EngineInterface, id: string): Promise<string | unde
   }
 }
 
-/** Starts the counts for this session. A reload of the mod keeps the counts it has. */
-async function startSession($: EngineInterface, isForced: boolean): Promise<void> {
+/**
+ * True when this loop is a subagent the counts are about: the agent list names it, and it is
+ * no fork, teammate or workflow agent. An engine fork (compaction, memory) and a workflow's
+ * agent carry ids the list does not name. A failed read says no: the turn is not counted.
+ */
+async function isSubagent($: EngineInterface, id: string): Promise<boolean> {
+  if (aside.has(id)) return false
+  try {
+    return (await $.agent.list()).some(row => row.id === id && isCounted(row))
+  } catch {
+    return false
+  }
+}
+
+/** Keeps this session's counts in the store, under its key. Counts with no key yet are not kept. */
+async function snapshot($: EngineInterface): Promise<void> {
+  const mine = await countsNow($)
+  if (mine.key === 0) return
+  await $.store.set(storeKey(mine.key), mine)
+}
+
+/** Drops the stored sessions beyond the newest 30. This session has a place among the 30 before its first snapshot. */
+async function prune($: EngineInterface): Promise<void> {
+  const mine = await countsNow($)
+  for (const key of sessionKeys(await $.store.keys(), mine.key).slice(KEEP_SESSIONS)) await $.store.delete(storeKey(key))
+}
+
+/**
+ * Makes the counts those of the session that runs now, whose key is its `startedAt`.
+ * A reload of the mod finds its counts in the state and keeps them. A resumed session starts
+ * a new process with the state empty and the same `startedAt`: its counts come back from the
+ * store, so the session cap and the score go on where they were. Counts of another session
+ * give way, with their gate and their memory of refused briefs.
+ */
+async function startSession($: EngineInterface, config: Config): Promise<void> {
   const usage = await $.session.usage()
   const had = await countsNow($)
-  if (!isForced && had.key === usage.startedAt) return
+  if (had.key === usage.startedAt) return
+  let stored: Counts | undefined
+  try {
+    const kept = await $.store.get(storeKey(usage.startedAt))
+    if (kept !== undefined) stored = fillCounts(kept)
+  } catch {
+    // A store that cannot be read brings nothing back: the session starts from the counts it has.
+  }
+  await commitCounts($, value => countsFor(value, usage.startedAt, stored))
+  const mine = await countsNow($)
+  if (had.key !== 0) {
+    await commitGate($, () => gateWith(emptyGate(), mine, config))
+    await commitSeen($, () => [])
+  } else if (stored !== undefined) {
+    await commitGate($, value => gateWith(value, mine, config))
+  }
+  sessionSpawns = -1
+  await prune($)
+}
+
+/** /delegate reset: this session's counts start over, in the state and in the store. */
+async function resetSession($: EngineInterface): Promise<void> {
+  const usage = await $.session.usage()
   await commitCounts($, () => emptyCounts(usage.startedAt))
   await commitGate($, () => emptyGate())
   await commitSeen($, () => [])
   sessionSpawns = -1
+  // Without this a resume would bring the cleared counts back from the last snapshot.
+  await $.store.delete(storeKey(usage.startedAt))
 }
 
-/** A /clear starts the conversation over: the counts, the memory of denied tasks and the pending notes go. */
+/**
+ * The conversation is over (a /clear, or a resume that puts another session in its place):
+ * the counts, the memory of refused briefs and the pending notes go. The next main turn
+ * finds the counts of the session that runs then.
+ */
 async function forget($: EngineInterface): Promise<void> {
   await commitCounts($, () => emptyCounts(0))
   await commitGate($, () => emptyGate())
@@ -160,37 +251,22 @@ async function forget($: EngineInterface): Promise<void> {
   sessionSpawns = -1
 }
 
-/** Sets the session key when a /clear left it at 0. */
-async function ensureKey($: EngineInterface): Promise<void> {
-  const had = await countsNow($)
-  if (had.key !== 0) return
-  const usage = await $.session.usage()
-  await commitCounts($, value => (value.key === 0 ? { ...value, key: usage.startedAt } : value))
-}
+/**
+ * The counts of the sessions the store keeps: the newest 30, this session among them with
+ * its counts as they stand now. Undefined when the store cannot be read.
+ */
+async function sessionsNow($: EngineInterface): Promise<Counts[] | undefined> {
+  try {
+    const mine = await countsNow($)
+    // After a /clear the counts have no key until the next turn: they still take one of the 30 places.
+    const keys = sessionKeys(await $.store.keys(), mine.key).slice(0, mine.key === 0 ? KEEP_SESSIONS - 1 : KEEP_SESSIONS)
+    const list: Counts[] = mine.key === 0 ? [mine] : []
+    for (const key of keys) list.push(key === mine.key ? mine : fillCounts(await $.store.get(storeKey(key))))
 
-/** Keeps this session's counts in the store, and drops the oldest sessions beyond the newest 30. */
-async function snapshot($: EngineInterface): Promise<void> {
-  const mine = await countsNow($)
-  if (mine.key === 0) return
-  await $.store.set(`${STORE_PREFIX}${mine.key}`, mine)
-}
-
-async function prune($: EngineInterface): Promise<void> {
-  const keys = (await $.store.keys()).filter(key => key.startsWith(STORE_PREFIX))
-  const old = keys.sort((a, b) => Number(b.slice(STORE_PREFIX.length)) - Number(a.slice(STORE_PREFIX.length))).slice(KEEP_SESSIONS)
-  for (const key of old) await $.store.delete(key)
-}
-
-async function allSessions($: EngineInterface): Promise<{ total: Counts; n: number }> {
-  const mine = await countsNow($)
-  const list: Counts[] = []
-  for (const key of (await $.store.keys()).filter(one => one.startsWith(STORE_PREFIX))) {
-    if (key === `${STORE_PREFIX}${mine.key}`) continue
-    list.push(fillCounts(await $.store.get(key)))
+    return list
+  } catch {
+    return undefined
   }
-  list.push(mine)
-
-  return { total: sumCounts(list), n: list.length }
 }
 
 /** Folds the token total and the window percents into the gate and shows the toasts that earns. Warn only. */
@@ -209,17 +285,11 @@ async function foldGate($: EngineInterface, config: Config, patch: { five?: numb
   for (const text of toasts) $.ui.toast(text)
 }
 
-/** True when the agent list names this id and it is not a fork: an engine fork (compaction, memory) is not a subagent of the model's. */
-async function isNamedSubagent($: EngineInterface, id: string): Promise<boolean> {
-  try {
-    return (await $.agent.list()).some(row => row.id === id && row.type !== 'fork')
-  } catch {
-    return false
-  }
-}
-
 export const register: Register = (on, options) => {
   const config: Config = configOf(options)
+  // Built once from the options: a thread is sent the same text for as long as it lives.
+  const policy = policyText(config)
+  const note = agentNote(config)
 
   on('session.start', async ($, e, next) => {
     await guard(() =>
@@ -229,7 +299,7 @@ export const register: Register = (on, options) => {
       }),
     )
     await guard(async () => {
-      await startSession($, false)
+      await startSession($, config)
       isOn = (await controlNow($)).on
       await prune($)
     })
@@ -251,27 +321,31 @@ export const register: Register = (on, options) => {
       }
     }
     if (asked.kind === 'reset') {
-      await guard(() => startSession($, true))
+      await guard(() => resetSession($))
       // The cleared counts no longer hold this turn's trigger: a turn that ends after a reset is
       // not credited against a trigger that is gone (it broke triggersDelegated <= triggers).
       turnNow = freshTurn()
 
       return { text: 'Counts cleared.' }
     }
+    const mine = await countsNow($)
+    const sessions = await sessionsNow($)
+    const streak = sessions === undefined ? undefined : streakOf(sessions)
     if (asked.kind === 'score') {
-      if (!asked.isAll) return { text: scoreText(await countsNow($), 'this session') }
-      const all = await allSessions($)
+      if (!asked.isAll) return { text: scoreText(mine, 'this session', streak) }
+      const all = sessions ?? [mine]
 
-      return { text: scoreText(all.total, `all ${all.n} stored sessions`) }
+      return { text: scoreText(sumCounts(all), `all ${all.length} stored sessions`, streak) }
     }
 
     return {
       text: statusText({
-        counts: await countsNow($),
+        counts: mine,
         gate: await gateNow($),
         isOn,
         live: await liveAgents($),
         config,
+        streak,
       }),
     }
   })
@@ -281,19 +355,22 @@ export const register: Register = (on, options) => {
     if (!config.policyText || e.traits.includes('bare') || e.traits.includes('teammate')) return base
     if (base.sections.some(section => section.id === POLICY_SECTION_ID)) return base
 
-    return { sections: [...base.sections, { id: POLICY_SECTION_ID, text: POLICY_TEXT, scope: 'session' }] }
+    return { sections: [...base.sections, { id: POLICY_SECTION_ID, text: policy, scope: 'session' }] }
   })
 
   on('tool.describe', { tool: 'Agent' }, async ($, e, next) => {
     const base = await next(e)
-    if (!config.policyText || base.description.includes(AGENT_NOTE)) return base
+    if (!config.policyText || base.description.includes(note)) return base
 
-    return { ...base, description: `${base.description}\n\n${AGENT_NOTE}` }
+    return { ...base, description: `${base.description}\n\n${note}` }
   })
 
   on('turn.start', async ($, e, next) => {
+    // A subagent's or a teammate's run starts a turn too. Only a main turn starts the count over:
+    // otherwise each subagent that starts would clear the turn cap, the nudge and the score of the turn it runs in.
+    if (e.agentId !== undefined) return next(e)
     turnNow = freshTurn()
-    await guard(() => ensureKey($))
+    await guard(() => startSession($, config))
 
     return next(e)
   })
@@ -305,9 +382,9 @@ export const register: Register = (on, options) => {
       if (config.nudgeRun > 0 && turnNow.run >= config.nudgeRun && !turnNow.trigger) {
         turnNow.trigger = true
         // Counted for the score even when the note itself is off.
-        const isNudging = config.nudge && turnNow.agents === 0
+        const isNudging = config.nudge && turnNow.own === 0
         if (isNudging) turnNow.nudged = true
-        if (isNudging) pending.push(nudgeText(turnNow.run))
+        if (isNudging) pending.push(nudgeText(turnNow.run, config))
         await guard(() => commitCounts($, value => ({ ...value, triggers: value.triggers + 1, nudges: value.nudges + (isNudging ? 1 : 0) })))
       }
     }
@@ -350,7 +427,14 @@ export const register: Register = (on, options) => {
 
   // Caps and counts. This hook never changes the event: agent-radar's model pick runs beside it untouched.
   on('agent.spawn', async ($, e, next) => {
-    if (!isOn || e.fork || e.workflow !== undefined || e.isTeammate === true) return next(e)
+    if (e.fork || e.workflow !== undefined || e.isTeammate === true) {
+      // Neither capped nor counted. Its id is set aside, so that nothing later takes it for a subagent.
+      const started = await next(e)
+      if (typeof started.agentId === 'string') setAside(started.agentId)
+
+      return started
+    }
+    if (!isOn) return next(e)
     const live = await liveAgents($)
     if (sessionSpawns < 0) {
       const have = (await countsNow($)).spawns
@@ -375,7 +459,11 @@ export const register: Register = (on, options) => {
     if (started.deny === undefined && started.agentId !== undefined) {
       turnNow.agents += 1
       sessionSpawns += 1
-      turnNow.stamps.push(await $.clock.now())
+      // An agent that a subagent starts takes a place under the caps, and no part in the main turn's score.
+      if (e.parentAgentId === undefined) {
+        turnNow.own += 1
+        turnNow.stamps.push(await $.clock.now())
+      }
       await guard(() => commitCounts($, value => ({ ...value, spawns: value.spawns + 1 })))
     }
 
@@ -396,20 +484,23 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    // Only the length of an answer is read, and only to see whether it is blank. A stopped agent is not blank.
-    const isEmpty = !e.isAborted && isEmptyAnswer(typeof e.answer === 'string' ? e.answer : '')
     const usage = e.usage
     if (e.agentId !== undefined) {
-      if (usage !== undefined) {
-        const add = tokensOf(usage)
-        await guard(async () => {
-          await commitCounts($, value => ({ ...value, tokens: value.tokens + add }))
-          await foldGate($, config, {})
-        })
-      }
-      if (isEmpty && isOn && (await isNamedSubagent($, e.agentId))) {
-        await guard(() => commitCounts($, value => ({ ...value, empty: value.empty + 1 })))
-        if (!pending.includes(EMPTY_NOTE)) pending.push(EMPTY_NOTE)
+      // The end of another loop's turn. Only a subagent's is counted: a fork, a teammate and a
+      // workflow agent are not what "subagent tokens" and "a subagent ended with no answer" speak of.
+      if (await isSubagent($, e.agentId)) {
+        if (usage !== undefined) {
+          const add = tokensOf(usage)
+          await guard(async () => {
+            await commitCounts($, value => ({ ...value, tokens: value.tokens + add }))
+            await foldGate($, config, {})
+          })
+        }
+        // Only the length of an answer is read, and only to see whether it is blank.
+        if (isOn && endedBlank(e)) {
+          await guard(() => commitCounts($, value => ({ ...value, empty: value.empty + 1 })))
+          if (!pending.includes(EMPTY_NOTE)) pending.push(EMPTY_NOTE)
+        }
       }
 
       // A subagent's text is its answer to its parent: it passes through untouched.
@@ -417,10 +508,10 @@ export const register: Register = (on, options) => {
     }
     const ended = turnNow
     await guard(async () => {
-      if (isOn && ended.trigger && ended.agents > 0) {
+      if (isOn && ended.trigger && ended.own > 0) {
         await commitCounts($, value => ({ ...value, triggersDelegated: value.triggersDelegated + 1 }))
       }
-      if (isOn && ended.agents >= 2) {
+      if (isOn && ended.own >= 2) {
         const first = Math.min(...ended.stamps)
         const last = Math.max(...ended.stamps)
         const together = ended.stamps.length >= 2 && last - first <= TOGETHER_MS
@@ -446,7 +537,11 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') await guard(() => forget($))
+    // What was counted since the last main turn ended goes to the store, so that a resume finds it.
+    // A /clear is left out: it ends the conversation, and its last snapshot is the one that stands.
+    if (e.reason !== 'clear') await guard(() => snapshot($))
+    // After a /clear or a resume the process goes on with another conversation, and no `session.start` says so.
+    if (e.reason === 'clear' || e.reason === 'resume') await guard(() => forget($))
 
     return next(e)
   })
