@@ -133,7 +133,7 @@ const STYLE =
 
 // ---------- Clawd ----------
 
-type Eyes = 'normal' | 'look' | 'scan' | 'down' | 'focus' | 'happy' | 'shades' | 'closed'
+type Eyes = 'normal' | 'look' | 'scan' | 'down' | 'focus' | 'happy' | 'shades' | 'closed' | 'crossed'
 
 type ClawdOpts = {
   eyes?: Eyes
@@ -143,6 +143,10 @@ type ClawdOpts = {
   armR?: string
   armLUp?: boolean
   armRUp?: boolean
+  /** Both arms hang low (a slump). */
+  armsLow?: boolean
+  /** The right arm lies across the face, over the right eye. */
+  palm?: boolean
   sit?: boolean
   /** Legs step in turn (typing, tapping a foot). */
   legs?: 'still' | 'walk' | 'tap'
@@ -165,6 +169,8 @@ function eyes(kind: Eyes): string {
       return spr(['.e.', 'e.e'], 3, 1) + spr(['.e.', 'e.e'], 10, 1)
     case 'closed':
       return rect(3, 2, 2, 1, 'e') + rect(10, 2, 2, 1, 'e')
+    case 'crossed':
+      return spr(['e.e', '.e.', 'e.e'], 3, 1) + spr(['e.e', '.e.', 'e.e'], 10, 1)
     case 'shades':
       return spr(['kkkkk.kkkkk', 'kkkkkkkkkkk', '.kkk...kkk.'], 2, 1) + rect(3, 1, 1, 1, 'w') + rect(9, 1, 1, 1, 'w')
   }
@@ -173,8 +179,11 @@ function eyes(kind: Eyes): string {
 /** Clawd, 16x8: a 12x6 body, a 2x2 arm on each side, four 1x2 legs. */
 function clawd(x: number, y: number, o: ClawdOpts = {}): string {
   const body = rect(2, 0, 12, 6, 'o') + rect(2, 5, 12, 1, 'O')
-  const left = o.armLUp ? rect(0, 0, 2, 2, 'o') + rect(1, 2, 1, 1, 'o') : rect(0, 2, 2, 2, 'o')
-  const right = o.armRUp ? rect(14, 0, 2, 2, 'o') + rect(14, 2, 1, 1, 'o') : rect(14, 2, 2, 2, 'o')
+  const low = o.armsLow ? 2 : 0
+  const left = o.armLUp ? rect(0, 0, 2, 2, 'o') + rect(1, 2, 1, 1, 'o') : rect(0, 2 + low, 2, 2, 'o')
+  // The palm is drawn last, over the eye; its shade sets it off from the face.
+  const right = o.palm ? '' : o.armRUp ? rect(14, 0, 2, 2, 'o') + rect(14, 2, 1, 1, 'o') : rect(14, 2 + low, 2, 2, 'o')
+  const palm = o.palm ? rect(8, 1, 8, 2, 'O') + rect(8, 3, 6, 1, 'B') : ''
   const armL = o.armL === undefined ? left : anim(o.armL, left)
   const armR = o.armR === undefined ? right : anim(o.armR, right)
   let legs = ''
@@ -189,7 +198,7 @@ function clawd(x: number, y: number, o: ClawdOpts = {}): string {
       legs = outer + inner
     }
   }
-  const whole = legs + body + armL + armR + eyes(o.eyes ?? 'normal')
+  const whole = legs + body + armL + armR + eyes(o.eyes ?? 'normal') + palm
 
   return at(x, y, o.move === undefined ? whole : anim(o.move, whole))
 }
@@ -237,22 +246,42 @@ function done(): string {
   return confetti + sparkle(6, 8, 0) + sparkle(16, 4, 0.5) + mood
 }
 
-function typingClawd(eyesKind: Eyes): string {
-  return clawd(22, 10, {
+/** Clawd at the keys; `slow` halves the pace (a heavy load). */
+function typingClawd(eyesKind: Eyes, x = 22, slow = false): string {
+  const [body, arm, lag] = slow ? ['1.2s', '.6s', '.3s'] : ['.6s', '.3s', '.15s']
+
+  return clawd(x, 10, {
     eyes: eyesKind,
-    move: 'bob .6s step-end infinite',
-    armL: 'bob .3s step-end infinite',
-    armR: 'bob .3s step-end infinite -.15s',
+    move: `bob ${body} step-end infinite`,
+    armL: `bob ${arm} step-end infinite`,
+    armR: `bob ${arm} step-end infinite -${lag}`,
   })
 }
 
-function working(): string {
-  const lines = [5, 8, 4, 7]
-    .map((w, i) => anim(`grow 1.6s steps(${w}) infinite ${-i * 0.4}s`, rect(7, 9 + i, w, 1, i % 2 ? 'c' : 'n'), [7, 9 + i]))
-    .join('')
-  const laptop = rect(5, 8, 14, 6, 'L') + rect(6, 9, 12, 4, 'k') + lines + rect(3, 14, 18, 1, 'l') + rect(4, 15, 16, 1, 'L')
+/** The laptop of the working scenes, with what its 12x4 screen (at 6, 9) shows. */
+function laptop(screen: string): string {
+  return rect(5, 8, 14, 6, 'L') + rect(6, 9, 12, 4, 'k') + screen + rect(3, 14, 18, 1, 'l') + rect(4, 15, 16, 1, 'L')
+}
 
-  return laptop + typingClawd('focus')
+const CODE = [5, 8, 4, 7]
+  .map((w, i) => anim(`grow 1.6s steps(${w}) infinite ${-i * 0.4}s`, rect(7, 9 + i, w, 1, i % 2 ? 'c' : 'n'), [7, 9 + i]))
+  .join('')
+
+function working(): string {
+  return laptop(CODE) + typingClawd('focus')
+}
+
+// The working scene under a load: the laptop three pixels left, and a pack that towers over Clawd.
+function backpack(): string {
+  const bag =
+    rect(30, 6, 9, 10, 'b') + rect(30, 6, 9, 2, 'B') + rect(38, 8, 1, 8, 'B') + rect(30, 15, 9, 1, 'B') +
+    rect(33, 10, 4, 4, 'B') + rect(34, 11, 2, 1, 'y') + rect(39, 11, 1, 3, 'l')
+  const roll = rect(31, 3, 7, 3, 'n') + rect(31, 3, 1, 3, 'N') + rect(37, 3, 1, 3, 'N') + rect(33, 3, 1, 3, 'N')
+  const strap = rect(30, 10, 1, 6, 'B')
+  const load = (inner: string): string => anim('bob 1.2s step-end infinite', inner)
+  const sweat = [0, 0.7].map((d, i) => at(18 - i * 2, 7 + i, anim(`drip 1.4s steps(5) infinite ${-d}s`, spr(['c', 'c'])))).join('')
+
+  return at(-3, 0, laptop(CODE)) + load(roll + bag) + typingClawd('focus', 19, true) + load(strap) + sweat
 }
 
 function read(): string {
@@ -313,31 +342,123 @@ function delegate(): string {
   return arrows + clawd(20, 10, { armLUp: true, armL: 'wave .6s step-end infinite', eyes: 'normal' }) + clipboard
 }
 
+// Asleep: a nightcap, a blanket, and z's that drift up to the moon.
+function sleep(): string {
+  const moon = spr(['..yyy.', '.yyy..', 'yyy...', 'yyy...', '.yyy..', '..yyy.'], 3, 2)
+  const stars = [
+    [12, 3, 0],
+    [1, 11, 0.9],
+    [15, 12, 0.4],
+  ]
+    .map(([x, y, d]) => anim(`on 2.4s step-end infinite ${-(d ?? 0)}s`, rect(x ?? 0, y ?? 0, 1, 1, 'y')))
+    .join('')
+  const zs = [
+    ['uuu', '.u.', 'uuu'],
+    ['uuuu', '..u.', '.u..', 'uuuu'],
+    ['uuuuu', '...u.', '..u..', '.u...', 'uuuuu'],
+  ]
+    .map((rows, i) => at(18 - i, 8 - i, anim(`zzz 3.6s steps(9) infinite ${-i * 1.2}s`, spr(rows))))
+    .join('')
+  const cap = spr(['....uu......', '...uuuu.....', '..uuuuuuuu..', '.ccccccccuyy'], 24, 8)
+  const blanket = rect(22, 15, 16, 3, 'U') + rect(22, 15, 16, 1, 'u')
+  const breath = 'bob 4s step-end infinite'
+
+  return moon + stars + zs + clawd(22, 12, { eyes: 'closed', sit: true, move: breath }) + anim(breath, cap) + blanket
+}
+
+/** A round badge, 11 across, with a mark in white: the sign of a test run's result. */
+function badge(color: string, shade: string, mark: readonly string[]): string {
+  const disc = ['...ddddd...', '..ddddddd..', '.ddddddddd.', 'ddddddddddd', 'ddddddddddd', 'ddddddddddd', 'ddddddddddd', 'ddddddddddd', '.ddddddddd.', '..sssssss..', '...sssss...']
+  const body = spr(disc.map(row => row.replaceAll('d', color).replaceAll('s', shade)))
+
+  return at(5, 5, anim('pop 2.5s step-end infinite', body + spr(mark, 2, 2), [5.5, 5.5]))
+}
+
+// The tests passed: a green tick, and Clawd jumps for it.
+function cheer(): string {
+  const tick = ['......w', '.....ww', 'w...ww.', 'ww.ww..', '.www...', '..w....']
+  const mood = clawd(22, 10, {
+    eyes: 'happy',
+    armLUp: true,
+    armRUp: true,
+    armL: 'wave .3s step-end infinite',
+    armR: 'wave .3s step-end infinite -.15s',
+    move: 'hop .6s step-end infinite',
+  })
+
+  return badge('n', 'N', tick) + sparkle(1, 2, 0) + sparkle(17, 3, 0.8) + mood
+}
+
+// The tests failed: a red cross, and Clawd's hand on his face.
+function facepalm(): string {
+  const cross = ['ww...ww', '.ww.ww.', '..www..', '..www..', '.ww.ww.', 'ww...ww']
+  const sigh = at(20, 9, anim('drip 2s steps(5) infinite', spr(['c', 'c'])))
+
+  return badge('r', 'B', cross) + sigh + clawd(22, 10, { eyes: 'closed', palm: true, move: 'shake 2.4s step-end infinite' })
+}
+
+// The turn broke: the laptop shows red and smokes, and Clawd sits dazed.
+function oops(): string {
+  const alarm = anim('on 1s step-end infinite', rect(6, 9, 12, 4, 'r') + rect(11, 9, 2, 2, 'w') + rect(11, 12, 2, 1, 'w'))
+  const smoke = [0, 0.8, 1.6].map((d, i) => at(8 + i * 3, 6, anim(`rise 2.4s steps(6) infinite ${-d}s`, spr(['g', 'g'])))).join('')
+  const stars = [0, 1.2].map(d => at(29, 9, anim(`dizzy 2.4s step-end infinite ${-d}s`, rect(0, 0, 1, 1, 'y')))).join('')
+
+  return laptop(alarm) + smoke + stars + clawd(22, 12, { eyes: 'crossed', armsLow: true, sit: true })
+}
+
+// A commit landed: a new dot on the branch, and Clawd plants a flag on it.
+function commit(): string {
+  const branch = rect(1, 16, 20, 1, 'L')
+  const dot = (x: number, c: string): string => spr(['.d.', 'ddd', '.d.'].map(row => row.replaceAll('d', c)), x, 15)
+  const fresh = anim('pop 2.5s step-end infinite', dot(19, 'n'), [20.5, 16.5])
+  const pole = rect(20, 3, 1, 12, 'l') + rect(20, 2, 1, 1, 'y')
+  const flag = [
+    ['rrrrrrr', 'rrrrrrr', '.rrrrrr', 'rrrrrrr'],
+    ['.rrrrrr', 'rrrrrrr', 'rrrrrrr', '.rrrrrr'],
+  ]
+    .map((rows, i) => anim(`${i ? 'off' : 'on'} .8s step-end infinite`, spr(rows, 13, 3)))
+    .join('')
+
+  return branch + dot(3, 'u') + dot(11, 'u') + fresh + pole + flag + clawd(22, 10, { eyes: 'happy', armLUp: true, move: 'bob .6s step-end infinite' })
+}
+
 const DRAW: Readonly<Record<Scene, () => string>> = {
   idle,
   relax,
+  sleep,
   done,
+  oops,
   working,
+  backpack,
   read,
   terminal,
   write,
   web,
   waiting,
   delegate,
+  cheer,
+  facepalm,
+  commit,
 }
 
 /** What each scene says to a reader who cannot see it. */
 export const ALT: Readonly<Record<Scene, string>> = {
   idle: 'Clawd is idle',
   relax: 'Clawd is relaxing with a drink',
+  sleep: 'Clawd is asleep',
   done: 'Clawd is celebrating a finished turn',
+  oops: 'Clawd is dazed: the turn ended in an error',
   working: 'Clawd is working on a laptop',
+  backpack: 'Clawd is working under a heavy backpack: the context is nearly full',
   read: 'Clawd is reading',
   terminal: 'Clawd is running commands at a terminal',
   write: 'Clawd is writing',
   web: 'Clawd is browsing the web',
   waiting: 'Clawd is waving: Claude needs you',
   delegate: 'Clawd is handing work to subagents',
+  cheer: 'Clawd is cheering: the tests passed',
+  facepalm: 'Clawd has a hand on his face: the tests failed',
+  commit: 'Clawd is planting a flag: a commit landed',
 }
 
 const cache = new Map<Scene, string>()
