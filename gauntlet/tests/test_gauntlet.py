@@ -57,10 +57,12 @@ def init(cwd, *args, task="Pick the better sorting baseline for input X.", ok=Tr
 
 
 def drive(cwd, *, standing=True, harvest="revise", swap_agree=True, winner=min, log=None, stop_after=None,
-          old_format=False, check_keeps=True, id_prefix=""):
+          old_format=False, check_keeps=True, id_prefix="", hostile=False, harvest_text=None, defend_text=None):
     """Play a fake run with `next` until DONE. The letter `winner` picks wins each match. Returns what it saw.
     Judges answer in the X/Y labels of their view with typed standing entries; old_format=True sends the 0.2.0
-    reply instead (competitor letters, untyped strings). harvest: revise, none (NO CHANGE) or failed (NO OUTPUT)."""
+    reply instead (competitor letters, untyped strings). harvest: revise, none (NO CHANGE) or failed (NO OUTPUT).
+    harvest_text and defend_text replace the champion's harvest revision and every defender's revision.
+    hostile=True: every judge also puts free text (the SECRET) wherever its JSON has room for it."""
     seen = {"starts": 0, "resumes": 0, "jobs": [], "blocks": {}}
     for _ in range(40):
         if stop_after and stop_after in seen["jobs"]:
@@ -85,10 +87,11 @@ def drive(cwd, *, standing=True, harvest="revise", swap_agree=True, winner=min, 
                     letter = job.split("-")[-1]
                     outs[0].write_text("ATTACK 1: CONCEDE. fixed\nATTACK 2: REBUT. it is there\n")
                     # Later letters write longer solutions, so the winner (A, B, ...) is the shorter one.
-                    outs[1].write_text(f"revised {SECRET} 12.5% " + "word " * (3 * (ord(letter) - 64)) + "\n")
+                    outs[1].write_text(defend_text or f"revised {SECRET} 12.5% " + "word " * (3 * (ord(letter) - 64)) + "\n")
                 elif job == "harvest":
                     outs[0].write_text("ITEM H1: CONCEDE. fixed\nITEM H2: REJECT. not in mine\nITEM H3: REJECT. no\n")
-                    outs[1].write_text({"none": "NO CHANGE\n", "failed": "NO OUTPUT\n"}.get(harvest, f"harvested {SECRET}\n"))
+                    outs[1].write_text(harvest_text or {"none": "NO CHANGE\n", "failed": "NO OUTPUT\n"}.get(
+                        harvest, f"harvested {SECRET}\n"))
                 else:
                     raise AssertionError(f"unknown resume {job}")
             elif START.search(block):
@@ -145,6 +148,16 @@ def drive(cwd, *, standing=True, harvest="revise", swap_agree=True, winner=min, 
                                                 ll: [{"attack": f"{wl} ATTACK 1", "type": "UNIT", "note": f"{SECRET} base"},
                                                      {"attack": "judge", "type": "wrong", "note": f"{SECRET} found"}]}
                                           ) if standing else {}}
+                    if hostile:
+                        # Free text in every field a judge can fill: none of it may reach the ledger.
+                        v.update(pick=f"{v['pick']} {SECRET}", match=SECRET, same_conclusion=SECRET, note=SECRET,
+                                 words={"X": SECRET}, totals={"X": SECRET}, winner=SECRET, margin=SECRET)
+                        for sc in v["scores"].values():
+                            sc.update(fatal=SECRET, comment=SECRET)
+                        if job == "check":
+                            v["rejects"] = [{"item": SECRET, "right": SECRET}, {"item": "H2", "right": True}, SECRET]
+                        for xs in (v.get("standing") or {}).values():
+                            xs.append({"attack": SECRET, "type": SECRET, "note": SECRET})
                     g(cwd, "verdict", job, stdin="Here you go:\n```json\n" + json.dumps(v) + "\n```", log=log)
             else:
                 raise AssertionError(f"unknown job {job}: {block}")
@@ -1043,9 +1056,9 @@ def test_give_up_restart_and_fallback():
         assert r.returncode == 2 and "never given up" in r.stderr
 
 
-def transcript(folder, aid, turns):
+def transcript(folder, aid, turns, cwd=None):
     """A sub-agent transcript in Claude Code's shape: user messages (str) and assistant turns
-    (list of ("tool", name, input) or ("text", str))."""
+    (list of ("tool", name, input) or ("text", str)). cwd: the working directory each line carries."""
     lines = []
     for t in turns:
         if isinstance(t, str):
@@ -1054,6 +1067,8 @@ def transcript(folder, aid, turns):
             content = [{"type": "tool_use", "name": x[1], "input": x[2]} if x[0] == "tool" else
                        {"type": "text", "text": x[1]} for x in t]
             lines.append({"type": "assistant", "message": {"role": "assistant", "content": content}})
+    for line in lines if cwd else []:
+        line["cwd"] = str(cwd)
     (folder / f"agent-{aid}.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
 
 
