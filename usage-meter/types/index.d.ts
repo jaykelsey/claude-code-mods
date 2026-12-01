@@ -11,13 +11,21 @@ export type Tally = {
   o: number
   /** Cache read tokens. */
   r: number
-  /** Cache write tokens. */
+  /** Cache write tokens, of either lifetime. */
   w: number
+  /**
+   * The part of `w` written for one hour, which costs more than a 5-minute write.
+   * Absent while there is none, and in a tally version 0.2 kept.
+   */
+  w1?: number
   /** Estimated dollars from the price table. */
   usd: number
   /** Loop turns counted. */
   n: number
-  /** Turns whose model has no price: their tokens are in the counts, not in `usd`. */
+  /**
+   * Turns whose model has no price: their tokens are in the counts, not in `usd`.
+   * Above 0, `usd` is a floor and the views draw it as "at least" (`$1.20+`).
+   */
   np: number
 }
 
@@ -32,13 +40,21 @@ export type AgentRow = {
   name?: string
   /** The model its last turn named, with any date suffix removed. */
   model?: string
-  /** `$.agent.list()`'s word for where the loop stands. */
+  /**
+   * `$.agent.list()`'s word for where the loop stands, or the meter's own `ended`:
+   * the list stopped naming the agent before the meter saw how it ended.
+   */
   status: string
   t: Tally
   /** How many times its loop ran (a resumed agent runs again). */
   runs: number
   first: number
   last: number
+  /**
+   * When a read of the agent list first missed it (ms), while its status is not an
+   * ended one. A minute later it is taken as `ended`. Absent while the list names it.
+   */
+  gone?: number
   teammate?: boolean
   /** The plugin that spawned it, when a plugin did. */
   by?: string
@@ -46,8 +62,13 @@ export type AgentRow = {
   firstHit?: number
 }
 
-/** What accrued from agents since the last turn ended (for the per-turn footer). */
-export type Win = { agents: number }
+/** What accrued from agents since the last main-loop turn ended (for the per-turn footer). */
+export type Win = {
+  /** Dollars of the agent turns in the window. */
+  agents: number
+  /** How many of those turns had no price, so `agents` is a floor. Absent while none. */
+  np?: number
+}
 
 /** What the pane's Diagnostics block shows: the facts that settle the open questions. */
 export type Diag = {
@@ -123,7 +144,10 @@ export type ViewId = 'overview' | 'models' | 'agents' | 'diag'
 export type Ui = {
   view: ViewId
   footer: boolean
-  /** The highest level each alert announced, so a reload does not announce it again. */
+  /**
+   * The highest level each alert announced, so a reload does not announce it again.
+   * `cost` is absent until the first measure, which starts it from the ledger's base.
+   */
   alerts: Record<string, number>
 }
 
