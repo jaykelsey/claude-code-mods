@@ -130,10 +130,11 @@ def sha(path):
 
 # ---------- state ----------
 
-def under(p, base):
-    """True when path string p is base or inside it."""
-    p, base = str(p), str(base).rstrip("/")
-    return p == base or p.startswith(base + "/")
+def under(p, base, sep="/"):
+    """True when path string p is base or inside it. The audit compares paths as transcripts write them (/); the
+    checks on the script's own files pass os.sep."""
+    p, base = str(p), str(base).rstrip(sep)
+    return p == base or p.startswith(base + sep)
 
 
 def inside(path, base):
@@ -143,7 +144,7 @@ def inside(path, base):
     real_base = os.path.realpath(base)
     p = os.path.abspath(str(path))
     for b in (os.path.abspath(str(base)), real_base):
-        if under(p, b):
+        if under(p, b, os.sep):
             p = os.path.normpath(os.path.join(real_base, os.path.relpath(p, b)))
             break
     else:
@@ -282,7 +283,7 @@ def check_paths(st, d):
     harvest = st.get("harvest") or {}
     named = list(st["sol"].values()) + list((st.get("finalists") or {}).values()) + list(st["hashes"])
     for p in named + ([harvest["path"]] if harvest.get("path") else []):
-        if not under(os.path.realpath(str(p)), run):
+        if not under(os.path.realpath(str(p)), run, os.sep):
             die(f"{d / 'state.json'} names a file outside the run folder, or one that a symlink leads out of "
                 "it. A sub-agent may have changed it: tell the user.")
 
@@ -1746,8 +1747,9 @@ def use_leaks(st, d, job, name, inp, cwd=None):
             write(p, cwd)
         if x is None:        # a judge that writes a script can read with it
             edits = [e for e in inp.get("edits") or [] if isinstance(e, dict)]
-            for text in [inp.get(k) for k in ("content", "new_string", "new_source")] + [e.get("new_string") for e in edits]:
-                in_code(text or "", cwd)
+            for e in [inp] + edits:
+                for key in ("content", "new_string", "new_source"):
+                    in_code(e.get(key) or "", cwd)
     elif name == "Glob":     # names only
         pat = str(inp.get("pattern") or "")
         full = pat if pat.startswith(("/", "~")) else os.path.join(str(p or cwd or ""), pat)
@@ -2821,7 +2823,8 @@ def print_fame(recs, last):
 
     def table(head, rows):
         ranked = sorted(rows.items(), key=lambda kv: (-kv[1]["wins"], -kv[1]["streak"], kv[0]))
-        print_table([(head, "wins", "entered", "streak")] + [(k, e["wins"], e["entered"], e["streak"]) for k, e in ranked])
+        print_table([(head, "wins", "entered", "streak")]
+                    + [(k, e["wins"], e["entered"], e["streak"]) for k, e in ranked])
 
     table("card (lens)", fame["cards"])
     if fame["models"]:

@@ -3,7 +3,7 @@
 `gauntlet.py` fills the `{{placeholders}}` and writes one brief file per job. Every competitor gets
 the task byte for byte the same. Do not edit a brief for one agent.
 
-Two rules of the script that the briefs below rely on:
+Three rules of the script that the briefs below rely on:
 
 - **Markers.** A revision file that starts with `NO CHANGE` means "my solution stands as it is". The
   script reads it leniently: any case, markdown or punctuation around it (`**NO CHANGE**`,

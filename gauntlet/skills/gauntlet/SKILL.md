@@ -168,7 +168,8 @@ For each `next`:
    If it rejects the reply (exit code 2 and one line that says why: broken JSON, a missing score,
    or an exact tie with no valid pick), give that judge a fresh run: a rejected reply changes
    nothing. A tie on everything is settled by the judge's pick, never by which solution was X; in
-   the harvest check a tie lets the revision out, because it is not worse. A job has one verdict:
+   the harvest check a tie with no valid pick lets the revision out, because it is not worse. A
+   job has one verdict:
    `verdict` refuses a second one unless you pass `--rerun "<reason>"`, and the ledger counts
    every re-run. Re-run a judge only when its reply was broken or it was taken back, never to get
    another winner.

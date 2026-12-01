@@ -16,7 +16,7 @@ an honest score against any answer you rejected earlier.
 | Judge | A blind judge checks every attack and scores both answers. It sees only its own view folder, with the pair as X and Y. The script adds the totals and picks the winner. | Fresh judge per match |
 | Swap judge | 1 match is judged again with the 2 answers in swapped order, to test position bias. | Fresh judge |
 | Harvest | The champion answers every attack still standing from all matches, then revises once (or writes NO CHANGE). | Champion, resumed |
-| Harvest check | A blind judge compares the revision with the judged answer and checks each REJECT. The revision goes out only if it is not worse (an exact tie lets it out). | Fresh judge |
+| Harvest check | A blind judge compares the revision with the judged answer and checks each REJECT. The revision goes out only if it is not worse (an exact tie with no pick lets it out). | Fresh judge |
 | Finale | `winner` opens with a champion card (card, model, a title earned in the run) and the last match's scores by criterion. | Script |
 | Final check | Only if you rejected an earlier answer: champion against that answer, blind. | Fresh judge |
 
