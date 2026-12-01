@@ -117,7 +117,7 @@ const KEYFRAMES: Readonly<Record<string, string>> = {
   send: '0%{transform:translate(0,0);opacity:0}10%{opacity:1}80%{opacity:1}100%{transform:translate(-14px,0);opacity:0}',
   tap: '0%{transform:translate(0,0)}50%{transform:translate(0,-1px)}',
   dance: '0%{transform:translate(0,0)}25%{transform:translate(-1px,-2px)}50%{transform:translate(0,0)}75%{transform:translate(1px,-2px)}',
-  zzz: '0%{transform:translate(0,0);opacity:0}15%{opacity:1}75%{opacity:1}100%{transform:translate(-5px,-7px);opacity:0}',
+  zzz: '0%{transform:translate(0,0);opacity:0}10%{opacity:1}50%{opacity:1}65%{transform:translate(-1px,-1px);opacity:0}100%{transform:translate(-1px,-1px);opacity:0}',
   pop: '0%{transform:scale(0)}12%{transform:scale(1.2)}24%{transform:scale(1)}',
   shake: '0%{transform:translate(0,0)}10%{transform:translate(-1px,0)}20%{transform:translate(1px,0)}30%{transform:translate(-1px,0)}40%{transform:translate(0,0)}',
   drip: '0%{transform:translate(0,0);opacity:1}100%{transform:translate(0,5px);opacity:0}',
@@ -183,7 +183,7 @@ function clawd(x: number, y: number, o: ClawdOpts = {}): string {
   const left = o.armLUp ? rect(0, 0, 2, 2, 'o') + rect(1, 2, 1, 1, 'o') : rect(0, 2 + low, 2, 2, 'o')
   // The palm is drawn last, over the eye; its shade sets it off from the face.
   const right = o.palm ? '' : o.armRUp ? rect(14, 0, 2, 2, 'o') + rect(14, 2, 1, 1, 'o') : rect(14, 2 + low, 2, 2, 'o')
-  const palm = o.palm ? rect(8, 1, 8, 2, 'O') + rect(8, 3, 6, 1, 'B') : ''
+  const palm = o.palm ? rect(8, 1, 6, 2, 'O') + rect(14, 1, 2, 3, 'O') : ''
   const armL = o.armL === undefined ? left : anim(o.armL, left)
   const armR = o.armR === undefined ? right : anim(o.armR, right)
   let legs = ''
@@ -273,15 +273,22 @@ function working(): string {
 
 // The working scene under a load: the laptop three pixels left, and a pack that towers over Clawd.
 function backpack(): string {
-  const bag =
-    rect(30, 6, 9, 10, 'b') + rect(30, 6, 9, 2, 'B') + rect(38, 8, 1, 8, 'B') + rect(30, 15, 9, 1, 'B') +
-    rect(33, 10, 4, 4, 'B') + rect(34, 11, 2, 1, 'y') + rect(39, 11, 1, 3, 'l')
-  const roll = rect(31, 3, 7, 3, 'n') + rect(31, 3, 1, 3, 'N') + rect(37, 3, 1, 3, 'N') + rect(33, 3, 1, 3, 'N')
-  const strap = rect(30, 10, 1, 6, 'B')
+  const pack = spr(
+    ['..BBBBB..', '.BbbbbbB.', 'BbbbbbbbB', 'BbbbbbbbB', 'BBBBBBBBB', 'BbbbyybbB', 'BbbbyybbB', 'BbbbbbbbB', 'BbbbbbbbB', 'BbbbbbbbB', '.BBBBBBB.'],
+    31,
+    5,
+  )
+  const roll = spr(['.nBnnnBn.', 'NnBnnnBnn', '.nBnnnBn.'], 31, 2)
+  const strap = rect(31, 10, 1, 6, 'B')
   const load = (inner: string): string => anim('bob 1.2s step-end infinite', inner)
-  const sweat = [0, 0.7].map((d, i) => at(18 - i * 2, 7 + i, anim(`drip 1.4s steps(5) infinite ${-d}s`, spr(['c', 'c'])))).join('')
+  const sweat = [
+    [19, 6, 0],
+    [26, 4, 0.7],
+  ]
+    .map(([x, y, d]) => at(x ?? 0, y ?? 0, anim(`drip 1.4s steps(5) infinite ${-(d ?? 0)}s`, spr(['c', 'c']))))
+    .join('')
 
-  return at(-3, 0, laptop(CODE)) + load(roll + bag) + typingClawd('focus', 19, true) + load(strap) + sweat
+  return at(-3, 0, laptop(CODE)) + load(roll + pack) + typingClawd('focus', 19, true) + load(strap) + sweat
 }
 
 function read(): string {
@@ -342,25 +349,25 @@ function delegate(): string {
   return arrows + clawd(20, 10, { armLUp: true, armL: 'wave .6s step-end infinite', eyes: 'normal' }) + clipboard
 }
 
-// Asleep: a nightcap, a blanket, and z's that drift up to the moon.
+// Asleep: a nightcap, a blanket, a low moon, and z's that drift up one after another.
 function sleep(): string {
-  const moon = spr(['..yyy.', '.yyy..', 'yyy...', 'yyy...', '.yyy..', '..yyy.'], 3, 2)
+  const moon = spr(['..yyy.', '.yyy..', 'yyy...', 'yyy...', '.yyy..', '..yyy.'], 1, 8)
   const stars = [
-    [12, 3, 0],
-    [1, 11, 0.9],
-    [15, 12, 0.4],
+    [2, 3, 0],
+    [15, 13, 0.9],
+    [18, 1, 0.4],
   ]
     .map(([x, y, d]) => anim(`on 2.4s step-end infinite ${-(d ?? 0)}s`, rect(x ?? 0, y ?? 0, 1, 1, 'y')))
     .join('')
   const zs = [
-    ['uuu', '.u.', 'uuu'],
-    ['uuuu', '..u.', '.u..', 'uuuu'],
-    ['uuuuu', '...u.', '..u..', '.u...', 'uuuuu'],
+    { rows: ['uuuu', '..u.', '.u..', 'uuuu'], x: 19, y: 8, delay: 0 },
+    { rows: ['uuuuu', '...u.', '..u..', '.u...', 'uuuuu'], x: 13, y: 4, delay: 2.4 },
+    { rows: ['uuuuuu', '....u.', '...u..', '..u...', '.u....', 'uuuuuu'], x: 6, y: 0, delay: 1.2 },
   ]
-    .map((rows, i) => at(18 - i, 8 - i, anim(`zzz 3.6s steps(9) infinite ${-i * 1.2}s`, spr(rows))))
+    .map(z => at(z.x, z.y, anim(`zzz 3.6s steps(4) infinite ${-z.delay}s`, spr(z.rows))))
     .join('')
   const cap = spr(['....uu......', '...uuuu.....', '..uuuuuuuu..', '.ccccccccuyy'], 24, 8)
-  const blanket = rect(22, 15, 16, 3, 'U') + rect(22, 15, 16, 1, 'u')
+  const blanket = rect(22, 16, 16, 2, 'U') + rect(22, 16, 16, 1, 'u')
   const breath = 'bob 4s step-end infinite'
 
   return moon + stars + zs + clawd(22, 12, { eyes: 'closed', sit: true, move: breath }) + anim(breath, cap) + blanket
@@ -394,7 +401,7 @@ function facepalm(): string {
   const cross = ['ww...ww', '.ww.ww.', '..www..', '..www..', '.ww.ww.', 'ww...ww']
   const sigh = at(20, 9, anim('drip 2s steps(5) infinite', spr(['c', 'c'])))
 
-  return badge('r', 'B', cross) + sigh + clawd(22, 10, { eyes: 'closed', palm: true, move: 'shake 2.4s step-end infinite' })
+  return badge('r', 'O', cross) + sigh + clawd(22, 10, { eyes: 'closed', palm: true, move: 'shake 2.4s step-end infinite' })
 }
 
 // The turn broke: the laptop shows red and smokes, and Clawd sits dazed.
@@ -409,9 +416,9 @@ function oops(): string {
 // A commit landed: a new dot on the branch, and Clawd plants a flag on it.
 function commit(): string {
   const branch = rect(1, 16, 20, 1, 'L')
-  const dot = (x: number, c: string): string => spr(['.d.', 'ddd', '.d.'].map(row => row.replaceAll('d', c)), x, 15)
+  const dot = (x: number, c: string): string => rect(x, 15, 3, 3, c)
   const fresh = anim('pop 2.5s step-end infinite', dot(19, 'n'), [20.5, 16.5])
-  const pole = rect(20, 3, 1, 12, 'l') + rect(20, 2, 1, 1, 'y')
+  const pole = rect(20, 3, 1, 12, 'L') + rect(20, 2, 1, 1, 'y')
   const flag = [
     ['rrrrrrr', 'rrrrrrr', '.rrrrrr', 'rrrrrrr'],
     ['.rrrrrr', 'rrrrrrr', 'rrrrrrr', '.rrrrrr'],
