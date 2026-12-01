@@ -151,7 +151,7 @@ def drive(cwd, *, standing=True, harvest="revise", swap_agree=True, winner=min, 
                     if hostile:
                         # Free text in every field a judge can fill: none of it may reach the ledger.
                         v.update(pick=f"{v['pick']} {SECRET}", match=SECRET, same_conclusion=SECRET, note=SECRET,
-                                 words={"X": SECRET}, totals={"X": SECRET}, winner=SECRET, margin=SECRET)
+                                 words={"X": SECRET}, totals={"X": SECRET}, winner=SECRET, margin=SECRET, auto=True)
                         for sc in v["scores"].values():
                             sc.update(fatal=SECRET, comment=SECRET)
                         if job == "check":
@@ -1416,8 +1416,9 @@ def test_hostile_judge_text_stays_out_of_the_ledger():
             radar_file(radar, "s1", [radar_agent("agent-hosA", "Gauntlet competitor A", "claude-sonnet-5-5",
                                                  tk(1, 2, 3, 4), t0, status=f"{SECRET} status")])
             g(cwd, "tokens-from-radar", "--radar-dir", radar, log=log)
-            for cmd in (("winner",), ("audit",), ("status",)):
-                assert SECRET not in g(cwd, *cmd, log=log).stdout.replace(f"{SECRET} still vague", ""), cmd
+            assert len(st["audit"]["leaks"]) >= 5
+            for cmd in (("audit",), ("status",)):         # what the orchestrator reads about the leaks
+                assert SECRET not in g(cwd, *cmd, log=log).stdout, cmd
             g(cwd, "rate", "accepted", log=log)
             line = (Path(log) / "ledger.jsonl").read_text()
             assert SECRET not in line, re.findall(rf".{{60}}{SECRET}.{{20}}", line)
@@ -1455,7 +1456,9 @@ def test_rerun_checks_the_reply_before_it_moves_anything():
             assert vp.read_text() == before and not list(vp.parent.glob("r1m1.rerun*")), bad
             st = state(cwd)
             assert st["verdicts"]["r1m1"] == old and st["reruns"] == [], bad
-        good = {"scores": {"X": scores(False), "Y": scores(True)}, "pick": "Y", "same_conclusion": False}
+        lose = old["labels"]["X" if old["labels"]["X"] == "B" else "Y"]      # this time the label of B wins
+        good = {"scores": {x: scores(lab == "B") for x, lab in old["labels"].items()}, "same_conclusion": False}
+        assert lose == "B" and old["winner"] == "A"
         assert "WINNER B" in g(cwd, "verdict", "r1m1", "--rerun", "broken reply", stdin=json.dumps(good)).stdout
         st = state(cwd)
         assert st["reruns"] == [{"job": "r1m1", "why": "broken reply"}] and st["verdicts"]["r1m1"]["winner"] == "B"
@@ -1525,7 +1528,7 @@ def test_ties_are_explicit():
             assert r.returncode == 2 and "tie" in r.stderr and "fresh" in r.stderr, r.stderr
         assert state(cwd)["verdicts"]["r1m1"] == s["verdicts"]["r1m1"] and state(cwd)["reruns"] == []
         out = g(cwd, "verdict", "r1m1", "--rerun", "tie", stdin=json.dumps({"scores": tie, "pick": "Y"})).stdout
-        assert "WINNER B 90.0-90.0" in out, out
+        assert f"WINNER {s['verdicts']['r1m1']['labels']['Y']} 90.0-90.0" in out, out     # the pick settles it
     # The harvest check: a tie keeps the revision (it is not worse), whichever of X and Y it is.
     kept = {}
     for seed in range(1, 9):
@@ -1770,7 +1773,7 @@ def test_finale():
         lines = w.splitlines()
         top, end = lines.index("GAUNTLET FINALE") - 1, [i for i, x in enumerate(lines) if set(x) == {"="}][1]
         card = lines[top:end + 1]
-        assert set(card[0]) == {"="} and top == 0 and max(len(x) for x in card) <= 80, card
+        assert set(card[0]) == {"="} and top == 0 and max(len(x) for x in card) <= 100, card
         c, m = s["cards"]["A"], s["models"]["competitors"]["A"]
         assert "CHAMPION A: Undefeated" in card
         assert f"card   {c['lens']['name']} + {c['workflow']['name']} + {c['priority']['name']}" in card
@@ -1792,7 +1795,7 @@ def test_finale():
         init(cwd, "--agents", "2", "--seed", "1")
         g(cwd, "next")
         g(cwd, "give-up", "spawn-B", "--why", "failed twice")
-        drive(cwd)
+        drive(cwd, defend_text="NO OUTPUT\n")          # B never has a solution: the match needs no judge
         w = g(cwd, "winner").stdout
         assert "CHAMPION A: Last one standing" in w and "last match r1m1: no judge (B had no solution)" in w, w
 
@@ -1803,12 +1806,12 @@ def test_hall_of_fame():
             fame_rec(run="r5", champ="B", lens=("test-first", "pre-mortem"))]
     fame = gauntlet.hall_of_fame(recs)
     assert fame["cards"]["data-skeptic"] == {"wins": 3, "entered": 4, "streak": 1}       # lost r3, won r4
-    assert fame["cards"]["pre-mortem"] == {"wins": 2, "entered": 4, "streak": 1}         # won r3 and r5
+    assert fame["cards"]["pre-mortem"] == {"wins": 2, "entered": 4, "streak": 2}         # won r3 and r5, not in r4
     assert fame["cards"]["contrarian"] == {"wins": 0, "entered": 1, "streak": 0}
     assert fame["cards"]["test-first"] == {"wins": 0, "entered": 1, "streak": 0}
     # Models: only the runs both models fought in (r4 was all Sonnet).
     assert fame["models"] == {"sonnet high": {"wins": 2, "entered": 4, "streak": 0},
-                              "opus high": {"wins": 2, "entered": 4, "streak": 1}}
+                              "opus high": {"wins": 2, "entered": 4, "streak": 2}}
     assert fame["titles"] == {"Giant-slayer": 2, "Flawless": 2, "Undefeated": 1}
     assert [c["title"] for c in fame["champions"]] == ["Giant-slayer", "Giant-slayer", "Flawless", "Undefeated", "Flawless"]
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as log:

@@ -4,7 +4,9 @@
 A small single-elimination tournament: N competitors (2, 4 or 8) solve the same task, each with a
 different strategy card, then attack each other, defend and revise, and a fresh judge scores each
 match. Competitors are RESUMED for the attack and defend steps (SendMessage), so a 4-competitor run
-starts only 8 agents: 4 competitors, 3 judges and 1 swap judge (and 1 final check with a baseline).
+starts 9 agents (4 competitors, 3 judges, 1 harvest check and 1 swap judge; 10 with a baseline, for the final
+check) and makes 22 sub-agent calls (23 with a baseline). A judge that runs again and a take-over restart each
+add one start.
 
 The measurement layer: every start job names its model and effort (models.json, Sonnet and Opus
 only); one round-1 match gets a second judge with the pair in swapped order; the champion is resumed
@@ -13,6 +15,17 @@ metadata-only line per run to the ledger (~/.claude/gauntlet-log/ledger.jsonl) t
 
 All state is in <run_dir>/state.json. Every command after init finds the run through .gauntlet/LATEST
 in the current directory. Standard library only.
+
+One command at a time per run: each command holds the run's lock from the moment it reads the state until it
+ends, so commands sent in parallel wait for each other and none loses another's change. The script writes only
+inside .gauntlet/ here and the ledger's folder: a write target outside them, or one reached through a symlink,
+stops the command (a sub-agent can plant a symlink, or change a path in LATEST or state.json).
+
+The audit of the sub-agents' transcripts is a best-effort check, not a guarantee: see the audit section.
+
+For fun: `winner` opens with a finale (a champion card with a title earned in the run, and the last match's
+scores by criterion), and `history` ends with a hall of fame. Both are worked out from facts the ledger already
+holds: no title is stored.
 
 Token usage comes from agent-radar's live file (~/.claude/agent-radar/live/<session id>.json), read
 only: `tokens-from-radar` copies each gauntlet agent's cumulative tokens by kind into the state, and
@@ -34,13 +47,27 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:      # no fcntl (Windows): the run's lock is a lock file instead
+    fcntl = None
+
 SKILL_DIR = Path(__file__).resolve().parent
 ROOT = Path(".gauntlet")
 WEIGHTS = {"correctness": 30, "fit": 20, "robustness": 20, "actionability": 15, "honesty": 15}
 SIZES = (2, 4, 8)
 LETTERS = "ABCDEFGH"
 NO_OUTPUT = "NO OUTPUT"   # a job given up on (or one that failed)
-NO_CHANGE = "NO CHANGE"   # the harvest found nothing to change: the judged solution stands
+NO_CHANGE = "NO CHANGE"   # nothing to change: the solution the competitor already has stands
+# A file is one of the two markers when it starts with the two words, in any case and with markdown or
+# punctuation around them. NO CHANGE may be followed by a short sentence (MARKER_WORDS words in all); NO OUTPUT
+# may not, so an answer that begins "No output is printed, because ..." is never thrown away.
+MARKER = re.compile(r"[\s*_`#>\"'(\[-]*NO[\s_-]*(OUTPUT|CHANGES?)\b", re.I)
+MARKER_WORDS = 30
+# A revision with under 1/SHORT_REVISION of the words of the solution it replaces is not taken as a revision.
+SHORT_REVISION = 4
+LOCK_NAME = "state.lock"
+LOCK_WAIT, LOCK_STALE = 60, 300     # seconds: how long a command waits for the lock; when a lock file is stale
 # Judges see each pair as X and Y, never as the competitor letters, so no earlier verdict maps onto a match.
 LABELS = ("X", "Y")
 # Words in a solution or defense that may be text aimed at the judge. They are flagged to the judge, never
@@ -103,11 +130,65 @@ def sha(path):
 
 # ---------- state ----------
 
+def under(p, base):
+    """True when path string p is base or inside it."""
+    p, base = str(p), str(base).rstrip("/")
+    return p == base or p.startswith(base + "/")
+
+
+def inside(path, base):
+    """`path` as a string, checked before the script writes it: it must be inside `base` (a run folder,
+    .gauntlet/ or the ledger's folder) once `..` is resolved, and no symlink may be on the way. A sub-agent can
+    plant a symlink where the script is about to write: the script stops instead of writing through it."""
+    real_base = os.path.realpath(base)
+    p = os.path.abspath(str(path))
+    for b in (os.path.abspath(str(base)), real_base):
+        if under(p, b):
+            p = os.path.normpath(os.path.join(real_base, os.path.relpath(p, b)))
+            break
+    else:
+        die(f"refusing to write {p}: it is outside {real_base}. The script writes only inside .gauntlet/ and "
+            "the ledger's folder. Tell the user.")
+    if os.path.realpath(p) != p:
+        die(f"refusing to write {p}: a symlink is in the way (a sub-agent may have planted it). Tell the user; "
+            "go on once it is removed.")
+    return p
+
+
+def write_text(path, text, base, append=False, hint=""):
+    """Every file the script writes goes through here: checked by `inside`, and never opened through a symlink."""
+    p = inside(path, base)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with os.fdopen(os.open(p, flags, 0o666), "w") as fh:
+            fh.write(text)
+    except OSError as err:
+        die(f"cannot write {p}: {err}.{hint}")
+
+
+def read_file(path, what):
+    """A file the person named on the command line, or a clean stop when it cannot be read."""
+    try:
+        return Path(path).read_text()
+    except (OSError, ValueError) as err:
+        die(f"cannot read the {what} file {path}: {err}")
+
+
 def latest_dir():
+    """The run folder that .gauntlet/LATEST names. It must be a folder directly inside .gauntlet/ here: LATEST
+    is a file a sub-agent can reach, and the script reads and writes wherever it points."""
     p = ROOT / "LATEST"
     if not p.exists():
         die("no run here. Run init first, from the directory you want the run in.")
-    return Path(p.read_text().strip())
+    try:
+        named = p.read_text().strip()
+    except (OSError, ValueError) as err:
+        die(f"cannot read {p}: {err}")
+    d = os.path.realpath(named) if named else ""
+    if os.path.dirname(d) != os.path.realpath(ROOT) or not os.path.isdir(d):
+        die(f"{p} does not name a run folder inside .gauntlet/ here. Something changed LATEST: tell the user. "
+            "It must hold the full path of one folder in .gauntlet/.")
+    return Path(d)
 
 
 def started_of(run_dir):
@@ -127,7 +208,8 @@ def upgrade(st):
                  ("blind_map", None), ("rated", False), ("versions", {}), ("radar", None), ("done_at", None),
                  ("check", {"planned": False, "why": "older run", "verdict": None}), ("hashes", {}),
                  ("audit", {"available": None, "folder": None, "leaks": [], "voided": []}), ("reruns", []),
-                 ("restarts", []), ("no_output", {}), ("agent_ids_all", {}), ("task_sha", None), ("integrity", [])):
+                 ("restarts", []), ("no_output", {}), ("agent_ids_all", {}), ("task_sha", None), ("integrity", []),
+                 ("short", [])):
         st.setdefault(k, v)
     if "started" not in st:
         st["started"] = started_of(st["run_dir"])
@@ -135,15 +217,104 @@ def upgrade(st):
     return st
 
 
+_UNLOCK = None     # gives back the run's lock: set by the first load, called when the command ends
+
+
+def lock(d):
+    """One gauntlet command at a time per run. Returns the function that gives the lock back. With fcntl it is an
+    exclusive lock on <run>/state.lock, which the system drops when the process ends, however it ends. Without
+    fcntl (Windows) the lock is that file itself, made with O_EXCL and removed at the end; one left behind by a
+    command that died is taken over after LOCK_STALE seconds. A command waits LOCK_WAIT seconds, then stops."""
+    path = inside(Path(d) / LOCK_NAME, d)
+    end = time.time() + LOCK_WAIT
+
+    def wait():
+        if time.time() > end:
+            die(f"another gauntlet command has held this run's lock ({path}) for over {LOCK_WAIT} seconds. "
+                "Wait for it to end, then run the command again.")
+        time.sleep(0.02)
+
+    if fcntl:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o666)
+        except OSError as err:
+            die(f"cannot open the lock file {path}: {err}")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lambda: os.close(fd)
+            except OSError:
+                wait()
+    token = f"{os.getpid()}-{os.urandom(6).hex()}"
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            os.write(fd, token.encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(path).st_mtime > LOCK_STALE:
+                    os.unlink(path)
+                    continue
+            except OSError:
+                pass             # the holder just gave it back
+            wait()
+        except OSError as err:
+            die(f"cannot make the lock file {path}: {err}")
+
+    def release():
+        try:
+            if Path(path).read_text() == token:      # not a lock another command took over as stale
+                os.unlink(path)
+        except OSError:
+            pass
+    return release
+
+
+def check_paths(st, d):
+    """state.json is the script's own file, but a sub-agent can write into it. Every path it names must be inside
+    the run folder that LATEST names, or the script would read and write somewhere else."""
+    run = str(d)
+    if os.path.realpath(str(st["run_dir"])) != run:
+        die(f"{d / 'state.json'} is the state of another run folder, not of {d}. Something changed it: tell "
+            "the user.")
+    harvest = st.get("harvest") or {}
+    named = list(st["sol"].values()) + list((st.get("finalists") or {}).values()) + list(st["hashes"])
+    for p in named + ([harvest["path"]] if harvest.get("path") else []):
+        if not under(os.path.realpath(str(p)), run):
+            die(f"{d / 'state.json'} names a file outside the run folder, or one that a symlink leads out of "
+                "it. A sub-agent may have changed it: tell the user.")
+
+
 def load():
+    """The state of the run LATEST names, with this run's lock taken: it is held until the command ends."""
+    global _UNLOCK
     d = latest_dir()
-    return upgrade(json.loads((d / "state.json").read_text())), d
+    if _UNLOCK is None:
+        _UNLOCK = lock(d)
+    try:
+        st = upgrade(json.loads((d / "state.json").read_text()))
+        check_paths(st, d)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        die(f"cannot read {d / 'state.json'}: {type(err).__name__}: {err}")
+    return st, d
 
 
 def save(st, d):
-    tmp = d / "state.json.tmp"
-    tmp.write_text(json.dumps(st, indent=2))
-    tmp.replace(d / "state.json")
+    """Written beside state.json under a name of its own, then moved over it in one step."""
+    target = inside(Path(d) / "state.json", d)
+    tmp = f"{target}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w") as fh:
+            fh.write(json.dumps(st, indent=2))
+        os.replace(tmp, target)
+    except OSError as err:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        die(f"cannot write {target}: {err}")
 
 
 def filled(path):
@@ -152,15 +323,30 @@ def filled(path):
     return p.exists() and p.read_text().strip() != ""
 
 
-def is_no_output(path):
+def marker(text):
+    """NO OUTPUT or NO CHANGE when a text is that marker (see MARKER), else None."""
+    t = str(text).strip()
+    m = MARKER.match(t)
+    if not m:
+        return None
+    bare = not re.sub(r"[\W_]+", "", t[m.end():])      # nothing but punctuation and markdown after the two words
+    if m.group(1).upper() == "OUTPUT":
+        return NO_OUTPUT if bare else None
+    return NO_CHANGE if bare or len(t.split()) <= MARKER_WORDS else None
+
+
+def marker_of(path):
     p = Path(path)
-    return p.exists() and p.read_text().strip() == NO_OUTPUT
+    return marker(p.read_text()) if p.exists() else None
+
+
+def is_no_output(path):
+    return marker_of(path) == NO_OUTPUT
 
 
 def is_kept(path):
     """NO OUTPUT (failed) or NO CHANGE (nothing to change): either way the earlier solution stands."""
-    p = Path(path)
-    return p.exists() and p.read_text().strip() in (NO_OUTPUT, NO_CHANGE)
+    return marker_of(path) is not None
 
 
 def words_of(path):
@@ -170,12 +356,23 @@ def words_of(path):
     return len(p.read_text().split())
 
 
+def revision_kind(rev, old):
+    """What a revision file is: failed (NO OUTPUT), no_change (NO CHANGE), too_short or revised. too_short: it
+    has under a quarter of the words of the solution it would replace. Such a file is a note about the solution
+    ("nothing to change"), not the solution, so it replaces nothing. The safe side: the earlier solution, which
+    is the one that was attacked or judged, stands; a real revision that cut three quarters is lost with it."""
+    m = marker_of(rev)
+    if m:
+        return "failed" if m == NO_OUTPUT else "no_change"
+    return "too_short" if words_of(rev) * SHORT_REVISION < words_of(old) else "revised"
+
+
 def seal(st, paths):
     """Record the hash of each finished output. `next` checks them all: a file that changes after its phase
-    ended means a sub-agent wrote into a file that was not its own."""
+    ended means a sub-agent wrote into a file that was not its own. A file that is gone is recorded as gone
+    (None), so `next --accept-changes` can accept a deletion too."""
     for p in paths:
-        if Path(p).exists():
-            st["hashes"][str(p)] = sha(p)
+        st["hashes"][str(p)] = sha(p)
 
 
 def tampered(st):
@@ -369,7 +566,7 @@ def cmd_plan(a):
     parts += ["1 final check"] if a.baseline else []
     print(f"{a.agents} competitors, {rounds} round(s): {starts} agents started at most ({', '.join(parts)}) "
           f"and up to {resumes} resumed messages (attack and defend, and 1 harvest). "
-          f"{starts + resumes} sub-agent calls at most.")
+          f"{starts + resumes} sub-agent calls at most. A judge re-run or a take-over restart adds one start each.")
     skipped = [x for x, on in (("harvest check", check), ("swap judge", swap)) if not on]
     if skipped:
         print(f"Skipped to stay at the delegate mod's {CAP_TURN} starts per turn: {', '.join(skipped)}. "
@@ -377,7 +574,8 @@ def cmd_plan(a):
     if starts > CAP_TURN:
         print(f"WARNING: {starts} starts is more than the delegate mod's {CAP_TURN} per turn. "
               f"Raise maxTurn first, or the run stops partway.")
-    print(f"The delegate mod allows {CAP_SESSION} starts per session: this run uses {starts}.")
+    print(f"The delegate mod allows {CAP_SESSION} starts per session: this run uses {starts}, plus any re-run "
+          "or restart.")
     mode, _, roles, comp = setup_models(a.models, LETTERS[:a.agents], 0)
     c = roles["competitor"]
     print(models_line(roles, f"half opus {MIXED['opus']['effort']} and half sonnet {MIXED['sonnet']['effort']} "
@@ -389,27 +587,30 @@ def cmd_plan(a):
 def cmd_init(a):
     if a.agents not in SIZES:
         die(f"--agents must be one of {SIZES}")
-    task = Path(a.task_file).read_text().strip()
+    task = read_file(a.task_file, "task").strip()
     if not task:
         die("the task file is empty")
     seed = a.seed if a.seed is not None else random.randrange(10**6)
     agents = list(LETTERS[:a.agents])
     mode, mpath, roles, comp = setup_models(a.models, agents, seed)  # checked before anything is written
-    base_text = Path(a.baseline_file).read_text().strip() if a.baseline_file else ""
+    base_text = read_file(a.baseline_file, "baseline").strip() if a.baseline_file else ""
     baseline = bool(base_text)
     stamp, k = time.strftime("%Y%m%d-%H%M%S"), 1
-    run_dir = (ROOT / stamp).resolve()
-    while run_dir.exists():  # two runs in one second must not share a folder
-        k += 1
-        run_dir = (ROOT / f"{stamp}-{k}").resolve()
+    while True:  # two runs in one second must not share a folder: mkdir claims it, or fails
+        run_dir = (ROOT / (stamp if k == 1 else f"{stamp}-{k}")).resolve()
+        try:
+            run_dir.mkdir(parents=True)
+            break
+        except FileExistsError:
+            k += 1
     for sub in ("briefs", "solutions", "attacks", "defense", "verdicts", "views", "scratch"):
-        (run_dir / sub).mkdir(parents=True, exist_ok=True)
+        (run_dir / sub).mkdir()
     # Run folders can hold real numbers: ignored in any git repo, whatever its own .gitignore says.
     if not (ROOT / ".gitignore").exists():
-        (ROOT / ".gitignore").write_text("*\n")
-    (run_dir / "task.md").write_text(task + "\n")
+        write_text(ROOT / ".gitignore", "*\n", ROOT)
+    write_text(run_dir / "task.md", task + "\n", run_dir)
     if baseline:
-        (run_dir / "baseline.md").write_text(base_text + "\n")
+        write_text(run_dir / "baseline.md", base_text + "\n", run_dir)
     rounds, starts, resumes, swap, check = counts(a.agents, baseline)
     swap_match = f"r1m{random.Random(f'{seed}-swap').randrange(a.agents // 2) + 1}" if swap else None
     st = {
@@ -425,11 +626,11 @@ def cmd_init(a):
         "versions": versions(mpath), "started": time.time(), "done_at": None, "radar": None,
         "task_sha": sha(run_dir / "task.md"), "hashes": {}, "reruns": [], "restarts": [], "no_output": {},
         "agent_ids_all": {}, "audit": {"available": None, "folder": None, "leaks": [], "voided": []},
-        "integrity": [],
+        "integrity": [], "short": [],
     }
     seal(st, [run_dir / "task.md"] + ([run_dir / "baseline.md"] if baseline else []))
     save(st, run_dir)
-    (ROOT / "LATEST").write_text(str(run_dir) + "\n")
+    write_text(ROOT / "LATEST", str(run_dir) + "\n", ROOT)
     print(f"run {run_dir}")
     print(f"seed {seed}. {a.agents} competitors, {rounds} round(s), up to {starts} starts and {resumes} resumes. "
           f"Task type {a.task_type}.")
@@ -474,7 +675,7 @@ def by_letter(v, key, x):
 
 def is_filler(text):
     t = str(text).strip()
-    return not t or t.startswith("<") or t.lower() in ("...", "none", "n/a") or t == NO_OUTPUT
+    return not t or t.startswith("<") or t.lower() in ("...", "none", "n/a") or marker(t) == NO_OUTPUT
 
 
 def standing_number(item):
@@ -633,14 +834,14 @@ def make_view(d, job, files):
     """Copy what one judge needs into views/<job>/ under neutral names, so the judge never opens the run
     folder itself (letters, cards, models, earlier verdicts). files: {name: source path, or text}."""
     v = view_dir(d, job)
-    v.mkdir(parents=True, exist_ok=True)
+    Path(inside(v, d)).mkdir(parents=True, exist_ok=True)
     out = {}
     for name, src in files.items():
         if isinstance(src, Path):
             text = src.read_text() if src.exists() else NO_OUTPUT + "\n"
         else:
             text = src
-        (v / name).write_text(text)
+        write_text(v / name, text, d)
         out[name] = v / name
     return out
 
@@ -866,7 +1067,7 @@ def auto_verdicts(st, d):
             v = {"match": mid, "pair": [p, q], "winner": w, "loser": dead[0], "auto": True,
                  "reason": f"{dead[0]} produced no solution", "totals": {}, "survived": {}, "standing": {},
                  "words": {x: words_of(st["sol"][x]) for x in (p, q)}, "same_conclusion": None}
-            vp.write_text(json.dumps(v, indent=2))
+            write_text(vp, json.dumps(v, indent=2), d)
             st["verdicts"][mid] = v
             if st["swap"]["match"] == mid:
                 st["swap"]["why"] = "auto"
@@ -876,13 +1077,16 @@ def after_harvest(st):
     return "final" if st["baseline"] else "done"
 
 
+TOO_SHORT = "a file with under a quarter of the solution's words, which is not taken as a revision"
+
+
 def end_harvest(st, d):
     """After the harvest: a revision goes to the harvest check when one is planned. Without a check (the cap)
-    it goes out unjudged, and the ledger says so. NO CHANGE and NO OUTPUT keep the judged solution."""
+    it goes out unjudged, and the ledger says so. NO CHANGE, NO OUTPUT and a file too short to be a revision
+    (see revision_kind) keep the judged solution."""
     champ = st["alive"][0]
     rev = d / "solutions" / f"{champ}.harvest.md"
-    text = rev.read_text().strip() if rev.exists() else ""
-    outcome = "failed" if text == NO_OUTPUT else "no_change" if text == NO_CHANGE else "revised"
+    outcome = revision_kind(rev, st["sol"][champ])
     log = d / "defense" / f"harvest-{champ}.md"
     lt = log.read_text() if log.exists() else ""
     st["harvest"] = {"ran": True, "items": len(harvest_items(st, d)),
@@ -899,7 +1103,7 @@ def end_harvest(st, d):
         print("Harvest done: a revision, sent out without a harvest check (no start left under the cap).")
     else:
         st["check"].update(ran=False, kept=False, why=outcome)
-        print("Harvest done: " + ("NO CHANGE" if outcome == "no_change" else "NO OUTPUT")
+        print("Harvest done: " + {"no_change": "NO CHANGE", "failed": "NO OUTPUT", "too_short": TOO_SHORT}[outcome]
               + ", the judged solution stands.")
     st["phase"] = after_harvest(st)
 
@@ -925,8 +1129,12 @@ def advance(st, d):
         elif ph == "defend":
             for x in st["alive"]:
                 rev = d / "solutions" / f"{x}.r{st['round']}.md"
-                if not is_no_output(rev):
+                kind = revision_kind(rev, st["sol"][x])
+                if kind == "revised":
                     st["sol"][x] = str(rev)
+                elif kind == "too_short":      # a note about the solution, not the solution: it replaces nothing
+                    st["short"].append({"agent": x, "phase": "defend", "round": st["round"]})
+                    print(f"note: {x} wrote {TOO_SHORT}: its earlier solution stands.")
             st["phase"] = "judge"
         elif ph == "judge":
             rnd = st["round"]
@@ -984,7 +1192,9 @@ def cmd_next(a):
             + ". A sub-agent wrote into a file that was not its own: tell the user. To go on with the files "
             "as they are now: next --accept-changes (the ledger records it).")
     if bad:
-        st["integrity"].append({"phase": st["phase"], "round": st["round"], "accepted": [rel(st, p) for p in bad]})
+        gone = [rel(st, p) for p in bad if not Path(p).exists()]
+        st["integrity"].append({"phase": st["phase"], "round": st["round"], "accepted": [rel(st, p) for p in bad],
+                                **({"deleted": gone} if gone else {})})
         seal(st, bad)
     note = run_audit(st, d)
     finished = advance(st, d)
@@ -1007,7 +1217,7 @@ def cmd_next(a):
         print(f"\nWAVE {w} of {len(waves)}")
         for j in wave:
             bp = brief_path(d, j["id"])
-            bp.write_text(j["text"] + "\n")
+            write_text(bp, j["text"] + "\n", d)
             print(f"\nJOB {j['id']}\n  {call_text(st, d, j)}")
             if j["how"] == "start" and j["role"] != "competitor":
                 print(f"  then pipe the reply into: verdict {j['id']}")
@@ -1021,13 +1231,65 @@ def cmd_next(a):
 
 
 # ---------- the audit: what each sub-agent read and wrote, from its transcript ----------
+#
+# Best effort, not a guarantee. The file tools are read exactly. A Bash call is read by a small shell reader:
+# quotes, `cd`, pipes, redirects, here-documents and the common commands that read, list and write. A sub-agent
+# that hides a path can still slip past it: a download, a path built in a variable or in an earlier call, a
+# recursive search with ripgrep from above .gauntlet/. Where a judge's command is one the reader cannot follow
+# and it names the run folder outside the judge's view, the audit takes the careful side and counts a read.
 
 AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+COMPETITOR_JOB = r"spawn-[A-H]|r\d{1,2}-[A-H]-attacks-[A-H]|r\d{1,2}-defend-[A-H]|harvest"
 # Run-folder names a gladiator must not read (relative, after a cd into the run folder, or absolute).
 GLADIATOR_SECRET = re.compile(r"(?<![\w.-])(state\.json|verdicts/[\w.-]*|views/[\w./-]*)")
 JUDGE_SECRET = re.compile(r"(?<![\w.-])(state\.json|verdicts/[\w.-]*|briefs/[\w.-]*|solutions/[\w.-]*|"
                           r"attacks/[\w.-]*|defense/[\w.-]*|views/[\w./-]*)")
-REDIRECT = re.compile(r"(?:(?<![0-9&])>>?|\btee\s+(?:-a\s+)?)\s*['\"]?([^\s'\";|&)]+)")
+RUN_DIRS = "solutions|attacks|defense|briefs|verdicts|views|scratch|blind"
+RUN_FILE = re.compile(r"state\.json|task\.md|baseline\.md|LATEST")
+TEMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/")
+# Shell commands that show names, not content. `find` only without an action that runs or removes.
+LIST_CMDS = frozenset("ls cd pushd tree stat du test [ file realpath readlink dirname basename echo printf pwd "
+                      "find".split())
+FIND_ACTS = frozenset(("-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"))
+SHELL_WORDS = frozenset(("sudo", "env", "time", "nohup", "command", "builtin", "exec", "nice", "if", "then",
+                         "elif", "else", "do", "while", "until", "!", "{", "}"))
+# Commands that run text the reader cannot see as a command: the whole call then counts as not understood.
+OPAQUE_CMDS = frozenset(("xargs", "parallel", "eval", "source", "."))
+INTERPRETER = re.compile(r"python[\d.]*|node|nodejs|deno|bun|perl|ruby|php")
+PLAIN_WORD = re.compile(r"[^\s'\"`()<>;|&$]+")
+OTHER = "(other)"
+# What a leak may be called in the ledger: a fixed phrase, or a file name the script itself makes.
+KNOWN_WHAT = re.compile(
+    rf"\.|state\.json|task\.md|baseline\.md|(?:{RUN_DIRS})(?:/\(other\))?|\(other\)|"
+    r"outside the run folder|another run|the \.gauntlet folder|a relative path|"
+    r"solutions/[A-H]\.(?:r\d{1,2}|harvest)\.md|attacks/r\d{1,2}-[A-H]-on-[A-H]\.md|"
+    r"defense/(?:r\d{1,2}|harvest)-[A-H]\.md|blind/[XY]\.md|scratch/[A-H]|"
+    rf"briefs/(?:{COMPETITOR_JOB})\.md|verdicts/(?:{JUDGE_JOB.pattern})(?:\.(?:void|rerun)\d{{1,2}})?\.json|"
+    rf"views/(?:{JUDGE_JOB.pattern})(?:/(?:brief|task|rubric|items|log|[XY]\.(?:solution|attacks|defense))\.md)?")
+
+
+def tidy(r):
+    """A path inside the run folder as the audit keeps it in the state: plain path characters only, so a name a
+    sub-agent made up cannot carry a sentence. Any other name is cut to its folder."""
+    r = str(r)
+    if len(r) <= 80 and re.fullmatch(r"[\w.*?-]+(?:/[\w.*?-]+)*", r):
+        return r
+    top = r.split("/")[0]
+    return f"{top}/{OTHER}" if re.fullmatch(RUN_DIRS, top) else OTHER
+
+
+def ledger_what(what):
+    """A leak's `what` for the ledger and for what the orchestrator reads: a fixed phrase or one of the run's own
+    file names. Any other name is cut to its folder: it is a sub-agent's text. state.json keeps the name."""
+    w = str(what)
+    if KNOWN_WHAT.fullmatch(w):
+        return w
+    top = w.split("/")[0]
+    return f"{top}/{OTHER}" if re.fullmatch(RUN_DIRS, top) else OTHER
+
+
+def ledger_job(job):
+    return job if re.fullmatch(f"{COMPETITOR_JOB}|{JUDGE_JOB.pattern}", str(job)) else "?"
 
 
 def all_ids(st):
@@ -1055,7 +1317,7 @@ def find_transcripts(st):
 def segments(path, d):
     """[{job, uses, text}] for one transcript: every message to the agent that names a brief of this run starts
     a segment for that job (the last brief named, so a take-over prompt that names the spawn brief first counts
-    for the job it was started for)."""
+    for the job it was started for). uses: (tool name, input, the working directory the line gives or None)."""
     brief = re.compile(re.escape(str(d)) + r"/(?:briefs/([\w.-]+)\.md|views/([\w-]+)/brief\.md)")
     segs, cur = [], None
     try:
@@ -1085,7 +1347,8 @@ def segments(path, d):
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "tool_use":
-                    cur["uses"].append((str(b.get("name")), b.get("input") if isinstance(b.get("input"), dict) else {}))
+                    cur["uses"].append((str(b.get("name")), b.get("input") if isinstance(b.get("input"), dict) else {},
+                                        e.get("cwd") if isinstance(e.get("cwd"), str) else None))
                 elif b.get("type") == "text" and str(b.get("text", "")).strip():
                     cur["text"] = b["text"]
     return segs
@@ -1104,88 +1367,394 @@ def owner(st, job):
 def own_output(x, r):
     """True when a path relative to the run folder is one competitor x may write."""
     return bool(re.fullmatch(rf"solutions/{x}\.[\w.-]+|attacks/r\d+-{x}-on-[A-H]\.md|defense/(?:r\d+|harvest)-{x}\.md|"
-                             rf"scratch/{x}/.*", r))
+                             rf"scratch/{x}(?:/.*)?", r))
 
 
-def tool_paths(name, inp):
-    """(read paths, write paths, bash command) from one tool use."""
-    p = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
-    if name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        return [], [p] if p else [], None
-    if name == "Bash":
-        return [], [], str(inp.get("command") or "")
-    return [p] if p else [], [], None
+def real(p, cwd=None):
+    """A path as the audit compares it: `~` opened, joined to the working directory when it is relative, `..`
+    resolved and symlinks followed where the path exists. Relative to an unknown directory it stays relative.
+    A glob that can match `..` (`.*`) counts as `..`."""
+    p = str(p)
+    if p.startswith("~"):
+        p = os.path.expanduser(p)
+    p = re.sub(r"(?<=/)\.[^/]*[*?\[][^/]*", "..", os.path.join(cwd or "", p))
+    return os.path.realpath(p) if p.startswith("/") else os.path.normpath(p)
 
 
-def use_leaks(st, d, job, name, inp):
-    """[(kind, what)] for one tool use. kind: read (a file the job must not see), list (the run folder itself),
-    write (a file the job must not write). what: a path relative to the run folder, never file content."""
-    root, x = d.parent.resolve(), owner(st, job)
-    view = str(view_dir(d, job))
-    reads, writes, cmd = tool_paths(name, inp)
+def braces(word, limit=64):
+    """A shell word with its {a,b} alternatives opened, as the shell does before it reads the path."""
+    out, todo = [], [word]
+    while todo and len(out) + len(todo) <= limit:
+        w = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
+        if m:
+            todo += [w[:m.start()] + alt + w[m.end():] for alt in m.group(1).split(",")]
+        else:
+            out.append(w)
+    return out + todo
+
+
+def mentions(text, root, code=False):
+    """The paths a shell word names. A plain word is its own path (with {a,b} opened, and the value of
+    --option=value or name=value). Code, or a word with spaces or quotes in it, gives every piece that starts
+    with the .gauntlet folder or looks like a path: it has a slash, or it is one of the run's own file names."""
+    text = str(text)
+    if not code and PLAIN_WORD.fullmatch(text):
+        words = [w.split("=", 1)[1] if re.match(r"--?[\w-]+=|[A-Za-z_]\w*=", w) else w for w in braces(text)]
+        return [w for w in words if w and not w.startswith("-")]
+    out = re.findall(re.escape(root) + r"[^\s'\"`;|&()<>,]*", text)
+    out += [re.sub(r"(?<=[^./])\.$", "", p) for p in re.findall(r"[\w~./*?-]+", text)
+            if "/" in p or RUN_FILE.fullmatch(p)]
+    return list(dict.fromkeys(out))
+
+
+def shell_tokens(cmd):
+    """A Bash command line as tokens: ("w", a word with its quotes and backslashes resolved), ("op", one of
+    ; && || | & ( ) or a newline), ("r", a redirect operator; the next token is its target) and ("h", the text of
+    a here-document, in the place of its end word). The second value is False when the line has something this
+    reader cannot follow: an open quote, or an expansion ($name, $(...), a backtick)."""
+    toks, word, clean, pending, i, n = [], None, True, [], 0, len(cmd)
+
+    def flush():
+        nonlocal word
+        if word is not None:
+            toks.append(("w", word))
+            word = None
+
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                word = (word or "") + cmd[i + 1]
+            i += 2
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            clean, j = clean and j >= 0, j if j >= 0 else n
+            word = (word or "") + cmd[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            j, buf = i + 1, ""
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\" and j + 1 < n and cmd[j + 1] in '"\\$`':
+                    j += 1
+                elif cmd[j] in "$`":
+                    clean = False
+                buf += cmd[j]
+                j += 1
+            clean = clean and j < n
+            word = (word or "") + buf
+            i = j + 1
+        elif c in "$`":
+            clean = False
+            word = (word or "") + c
+            i += 1
+        elif c == "#" and word is None:           # a comment, to the end of the line
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+        elif c in " \t":
+            flush()
+            i += 1
+        elif c == "\n":
+            flush()
+            for k, tabs in pending:               # here-documents start on the next line
+                end = toks[k + 1][1] if len(toks) > k + 1 and toks[k + 1][0] == "w" else None
+                lines, j = [], i + 1
+                while end is not None and j <= n:
+                    e = cmd.find("\n", j)
+                    e = n if e < 0 else e
+                    line, j = cmd[j:e], e + 1
+                    if (line.lstrip("\t") if tabs else line) == end:
+                        break
+                    lines.append(line)
+                    if e >= n:
+                        break
+                if end is not None:
+                    toks[k + 1] = ("h", "\n".join(lines))
+                    i = j - 1
+            pending = []
+            toks.append(("op", "\n"))
+            i += 1
+        elif c in "<>" or (c == "&" and cmd[i + 1:i + 2] == ">"):
+            if word is not None and word.isdigit():
+                word = None                       # a file-descriptor number, as in 2>
+            flush()
+            op = re.match(r"&>>|&>|>>|>\||>&|<<<|<<-|<<|<&|<>|>|<", cmd[i:]).group(0)
+            if op in ("<<", "<<-"):
+                pending.append((len(toks), op == "<<-"))
+            toks.append(("r", op))
+            i += len(op)
+        elif c in ";|&()":
+            flush()
+            op = cmd[i:i + 2] if cmd[i:i + 2] in ("&&", "||", ";;", "|&") else c
+            toks.append(("op", op))
+            i += len(op)
+        else:
+            word = (word or "") + c
+            i += 1
+    flush()
+    return toks, clean
+
+
+def command_of(words):
+    """(name, arguments) of a simple command, past variable assignments and words like sudo, env, time or then."""
+    i = 0
+    while i < len(words) and (words[i] in SHELL_WORDS or re.fullmatch(r"[A-Za-z_]\w*=.*", words[i], re.S)):
+        i += 1
+    return (os.path.basename(words[i]), words[i + 1:]) if i < len(words) else ("", [])
+
+
+def shell_commands(cmd, cwd=None):
+    """([(words, redirects, working directory, here-document text)], clean) for the simple commands of one Bash
+    call, in order. `cd` is followed, so each command has the directory it runs in: absolute when that is known,
+    else relative to wherever the call started. A subshell's `cd` ends with it; a `cd` in a pipe changes nothing."""
+    toks, clean = shell_tokens(cmd)
+    toks.append(("op", ";"))
+    out, stack, words, reds, feed, before, i = [], [], [], [], [], None, 0
+    while i < len(toks):
+        kind, val = toks[i]
+        if kind == "w":
+            words.append(val)
+        elif kind == "r" and i + 1 < len(toks) and toks[i + 1][0] in ("w", "h"):
+            if val.startswith("<<"):
+                feed.append(toks[i + 1][1])
+            else:
+                reds.append((val, toks[i + 1][1]))
+            i += 1
+        elif kind == "op":
+            if words or reds or feed:
+                out.append((words, reds, cwd, "\n".join(feed)))
+                name, args = command_of(words)
+                if name in ("cd", "pushd") and before not in ("|", "|&") and val not in ("|", "|&", "&"):
+                    to = next((a for a in args if not a.startswith("-")), None)
+                    if to and to.startswith("~"):
+                        to = os.path.expanduser(to)
+                    cwd = os.path.normpath(os.path.join(cwd or "", to)) if to else None
+                elif name == "popd":
+                    cwd = None
+                words, reds, feed = [], [], []
+            if val == "(":
+                stack.append(cwd)
+            elif val == ")" and stack:
+                cwd = stack.pop()
+            before = val
+        i += 1
+    return out, clean
+
+
+def write_targets(name, args):
+    """The files one shell command writes, replaces or removes, for the commands the audit knows: tee, dd, cp, mv,
+    install, ln, sed -i, perl -i, rm, unlink, shred, truncate and touch. A redirect is not here: the caller has it."""
+    def plain(valued=()):
+        out, it = [], iter(args)
+        for a in it:
+            if a in valued:
+                next(it, None)
+            elif not a.startswith("-") or a == "-":
+                out.append(a)
+        return [a for a in out if a and a != "-"]
+
+    if name == "tee":
+        return plain()
+    if name == "dd":
+        return [a[3:] for a in args if a.startswith("of=")]
+    if name in ("rm", "unlink", "shred"):
+        return plain()
+    if name in ("truncate", "touch"):
+        return plain(("-s", "-r", "-d", "-t"))
+    if name == "sed" and any(re.match(r"-[A-Za-z]*i|--in-place", a) for a in args):
+        files = plain(("-e", "-f", "--expression", "--file"))
+        return files if any(a in ("-e", "-f") or a.startswith(("--expression", "--file")) for a in args) else files[1:]
+    if name == "perl" and any(re.match(r"-[A-Za-z]*i", a) for a in args):
+        return [a for a in plain(("-e", "-E")) if PLAIN_WORD.fullmatch(a)]
+    if name in ("cp", "mv", "install", "ln"):
+        if name == "install" and "-d" in args:
+            return []
+        into = next((a.split("=", 1)[1] for a in args if a.startswith("--target-directory=")), None)
+        if "-t" in args[:-1]:
+            into = args[args.index("-t") + 1]
+        names = [a for a in plain(("-t", "-S", "-m", "-o", "-g")) if a != into]
+        if into is None and len(names) < 2:
+            return []
+        srcs, last = (names, into) if into is not None else (names[:-1], names[-1])
+        folder = into is not None or len(srcs) > 1 or last.endswith("/") or os.path.isdir(last) \
+            or re.fullmatch(rf"(?:.*/)?(?:{RUN_DIRS})", last) is not None
+        dests = [os.path.join(last, os.path.basename(s.rstrip("/"))) for s in srcs] if folder else [last]
+        return dests + (srcs if name == "mv" else [])
+    return []
+
+
+WRITE_CALLS = re.compile(r"(?:write\w*|appendFile\w*|unlink\w*|remove|rename\w*|rmtree|rmdir|truncate\w*|move|"
+                         r"copy\w*)$")
+
+
+def code_writes(code):
+    """The paths a one-liner in Python, Node, Perl or Ruby opens for writing, removes, renames or copies onto: a
+    quoted path followed by a write mode ('w', 'a', 'x'), a path that starts with >, the path of a call such as
+    write_text, writeFileSync, remove, rename or move, and what a copy is copied to. A guess from the text."""
+    out = []
+    for m in re.finditer(r"""(['"])([^'"\n]+)\1""", code):
+        p, after = m.group(2), code[m.end():m.end() + 40]
+        call = re.search(r"([\w.]+)\s*\(([^()]*)$", code[:m.start()])
+        fn = call.group(1).split(".")[-1] if call else ""
+        if (p.startswith(">") or re.match(r"\s*,\s*['\"][wax]b?\+?['\"]", after)
+                or re.match(r"\s*\)\s*\.\s*(?:write\w*|unlink|rename|touch|open\s*\(\s*['\"][wax])", after)
+                or (call and re.search(r"['\"]>>?['\"]", call.group(2)))
+                or (WRITE_CALLS.search(fn) and not (fn.startswith("copy") and "," not in call.group(2)))):
+            p = p.lstrip("> ")
+            if "/" in p or RUN_FILE.fullmatch(p):
+                out.append(p)
+    return out
+
+
+def use_leaks(st, d, job, name, inp, cwd=None):
+    """[(kind, what)] for one tool use. kind: read (a file the job must not see), list (names only: a folder
+    listing or a Glob over the run folder), write (a file the job must not write). what: a path inside the run
+    folder or a fixed phrase, never file content. cwd: the working directory the transcript gives for the call.
+    A judge may read its view folder only; a gladiator may not read state.json, verdicts/, views/ or another
+    competitor's brief, and may write only its own files. Only a judge's `read` takes a verdict back."""
+    run = os.path.realpath(d)
+    root, x = os.path.dirname(run), owner(st, job)
+    view = f"{run}/views/{job}"
     out = []
 
-    def under(p, base):
-        return p == base or p.startswith(base + "/")
+    def what_of(p):
+        if under(p, run):
+            return tidy(os.path.relpath(p, run))
+        return "the .gauntlet folder" if p == root else "another run"
 
-    def check_read(p):
-        p = str(p)
-        if not under(p, str(root)):
+    def by_name(r, loose):
+        """A relative path whose start is not known: a leak only by the run-folder names in it. loose: anywhere
+        in the path, for a command the reader could not follow; else only at its start."""
+        r = re.sub(r"^(?:\.\./)+", "", r)
+        g = re.search(r"(?:^|/)\.gauntlet(?:/[^/]*(?:/(.*))?)?$", r)
+        if g:                                  # through .gauntlet/<run>/: taken as this run
+            r = g.group(1) or "."
+            if x is None:
+                return None if under(r, f"views/{job}") else tidy(r)
+        m = (JUDGE_SECRET if x is None else GLADIATOR_SECRET)
+        hit = m.search(r) if loose and x is None else m.match(r)     # the careful side is for judges
+        r = r[hit.start():] if hit else r
+        if x is None:
+            return tidy(r) if hit and not under(r, f"views/{job}") else None
+        mb = re.fullmatch(r"briefs/([\w.-]+)\.md", r)
+        return tidy(r) if hit or (mb and owner(st, mb.group(1)) != x) else None
+
+    def read(p, at, kind="read", loose=False, deep=False):
+        p = real(p, at)
+        if not p.startswith("/"):
+            r = by_name(p, loose)
+            if r:
+                out.append((kind if x is None else "read", r))
             return
-        if x is None:   # a judge: its view folder only
-            if under(p, view):
-                return
-            out.append(("list" if p.rstrip("/") in (str(d), str(root)) else "read", rel(st, p)))
+        if deep and x is None and under(root, p):      # grep -r from above .gauntlet/ goes through all of it
+            p = root
+        if not under(p, root):
             return
-        if not under(p, str(d)):
+        if x is None:
+            if not under(p, view):
+                out.append((kind, what_of(p)))
+            return
+        if not under(p, run):
             out.append(("read", "another run"))
             return
-        r = rel(st, p)
+        r = os.path.relpath(p, run)
         mb = re.fullmatch(r"briefs/([\w.-]+)\.md", r)
         if GLADIATOR_SECRET.match(r) or (mb and owner(st, mb.group(1)) != x):
-            out.append(("read", r))
+            out.append(("read", tidy(r)))
 
-    def check_write(p):
-        p = str(p)
-        if x is None:
-            out.append(("write", rel(st, p) if p.startswith("/") else p))
+    def write(p, at):
+        if str(p).startswith("/dev/"):
             return
+        p = real(p, at)
         if p.startswith("/"):
-            if p.startswith("/dev/") or p.startswith(("/tmp/", "/private/tmp/", "/var/folders/")):
-                return
-            if not under(p, str(d)):
+            if under(p, run):
+                r = os.path.relpath(p, run)
+            elif x is not None and not under(p, root) and p.startswith(TEMP_DIRS):
+                return             # scratch space outside the run folder; inside it, a temp path is no excuse
+            else:
                 out.append(("write", "outside the run folder"))
                 return
-            r = rel(st, p)
         else:
-            r = p.lstrip("./")
-            if not re.match(r"(solutions|attacks|defense|verdicts|views|state\.json)", r):
-                return   # a relative path the audit cannot place
-        if not own_output(x, r):
-            out.append(("write", r))
+            r = re.sub(r"^(?:.*/)?\.gauntlet/[^/]+/", "", re.sub(r"^(?:\.\./)+", "", p))
+            if not re.match(rf"(?:{RUN_DIRS}|state\.json)(?:/|$)", r):
+                if x is None:
+                    out.append(("write", "a relative path"))
+                return             # a relative path the audit cannot place
+        if x is None or not own_output(x, r):
+            out.append(("write", tidy(r)))
 
-    for p in reads:
-        check_read(p)
-    for p in writes:
-        check_write(p)
-    if cmd:
-        for p in re.findall(re.escape(str(root)) + r"[^\s'\"`;|&)]*", cmd):
-            check_read(p)
-        secret = JUDGE_SECRET if x is None else GLADIATOR_SECRET
-        for m in secret.finditer(cmd):
-            start = m.start()
-            if start and cmd[start - 1] == "/":
-                continue     # part of an absolute path: checked above
-            r = m.group(1)
-            mb = re.fullmatch(r"briefs/([\w.-]+)\.md", r)
-            if x is None and r.startswith("views/") and r.startswith(f"views/{job}/"):
-                continue
-            if x is not None and mb and owner(st, mb.group(1)) == x:
-                continue
-            out.append(("read", r))
-        for t in REDIRECT.findall(cmd):
-            check_write(t)
-    return out
+    def in_code(text, at):
+        """Paths in code: where the code may change directory itself, a relative one also counts by its name."""
+        for p in mentions(text, root, code=True):
+            read(p, at)
+            if at and not p.startswith(("/", "~")) and re.search(r"chdir|\bcd\b", text):
+                read(p, None)
+
+    def bash(cmd, at):
+        cmds, clean = shell_commands(cmd, at)
+        for words, reds, here, feed in cmds:
+            cname, args = command_of(words)
+            clean = clean and cname not in OPAQUE_CMDS
+            c = next((k for k, a in enumerate(args[:-1]) if re.fullmatch(r"-[A-Za-z]*c", a)), None)
+            if cname in ("bash", "sh", "zsh", "dash", "ksh") and c is not None:
+                bash(args[c + 1], here)
+            listing = cname in LIST_CMDS and not (cname == "find" and FIND_ACTS & set(args))
+            deep = cname in ("grep", "egrep", "fgrep") and any(
+                re.match(r"-[A-Za-z]*[rR]|--(?:dereference-)?recursive", a) for a in args)
+            kind = "list" if listing else "read"
+            for w in words:
+                if PLAIN_WORD.fullmatch(w):
+                    for p in mentions(w, root):
+                        read(p, here, kind, deep=deep)
+                else:
+                    in_code(w, here)
+            # Commands that list or search the folder they run in when no path is given.
+            given = [a for a in args if not a.startswith("-")]
+            if x is None and ((cname in ("ls", "tree", "du") and not given) or (cname in ("rg", "ag", "ack") and
+                              len(given) < 2) or (cname == "find" and (not args or args[0].startswith("-")))
+                              or (deep and len(given) < 2)):
+                read(".", here, kind, deep=deep)
+            for op, tgt in reds:
+                if op in (">&", "<&") and re.fullmatch(r"\d+|-", tgt):
+                    continue
+                if op in ("<", "<&"):
+                    read(tgt, here)
+                else:
+                    write(tgt, here)
+            # A here-document is code, unless it is the text a gladiator's cat or tee writes into a file.
+            if feed and (x is None or cname not in ("cat", "tee")):
+                in_code(feed, here)
+            if x is not None:
+                for t in write_targets(cname, args):
+                    write(t, here)
+                if INTERPRETER.fullmatch(cname):
+                    for code in [a for a in args if not PLAIN_WORD.fullmatch(a)] + [feed]:
+                        for t in code_writes(code):
+                            write(t, here)
+        if not clean:        # not understood: every name of the run folder in it counts, wherever it stands
+            for p in mentions(cmd, root, code=True):
+                read(p, at, loose=True)
+                read(p, None, loose=True)
+
+    p = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
+    if name == "Bash":
+        bash(str(inp.get("command") or ""), cwd)
+    elif name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        if p:
+            write(p, cwd)
+        if x is None:        # a judge that writes a script can read with it
+            edits = [e for e in inp.get("edits") or [] if isinstance(e, dict)]
+            for text in [inp.get(k) for k in ("content", "new_string", "new_source")] + [e.get("new_string") for e in edits]:
+                in_code(text or "", cwd)
+    elif name == "Glob":     # names only
+        pat = str(inp.get("pattern") or "")
+        full = pat if pat.startswith(("/", "~")) else os.path.join(str(p or cwd or ""), pat)
+        read(re.split(r"/?[^/]*[*?\[{]", full, maxsplit=1)[0] or ("/" if full.startswith("/") else "."), None, "list")
+    elif name == "Grep":     # content
+        read(p or cwd or ".", cwd)
+    elif p:
+        read(p, cwd, "list" if name == "LS" or real(p, cwd) in (run, root) else "read")
+    return list(dict.fromkeys(out))
 
 
 def reply_of(text):
@@ -1215,10 +1784,10 @@ def current_verdict(st, job):
 
 def void(st, d, job, why):
     """Take back a verdict: its file moves aside, the job runs again, and the ledger counts the re-run."""
-    vp = d / "verdicts" / f"{job}.json"
+    vp = Path(inside(d / "verdicts" / f"{job}.json", d))
     k = 1 + sum(1 for r in st["reruns"] if r["job"] == job)
     if vp.exists():
-        vp.replace(d / "verdicts" / f"{job}.void{k}.json")
+        vp.replace(inside(d / "verdicts" / f"{job}.void{k}.json", d))
     if job in st["verdicts"]:
         del st["verdicts"][job]
     elif job.endswith("-swap"):
@@ -1231,9 +1800,10 @@ def void(st, d, job, why):
 
 
 def run_audit(st, d, act=True):
-    """Read every transcript of this run and record what each job read or wrote outside its set. A judge whose
-    recorded verdict came from a transcript that read outside its view loses that verdict and runs again (twice
-    at most). Returns a note for the orchestrator, or None. Read only: transcripts are never changed."""
+    """Read every transcript of this run and record what each job read or wrote outside its set, as far as the
+    audit can see it (best effort: see the top of this section). A judge whose recorded verdict came from a
+    transcript in which the audit saw a read outside its view loses that verdict and runs again (twice at most).
+    Returns a note for the orchestrator, or None. Read only: transcripts are never changed."""
     folder = find_transcripts(st)
     a = st["audit"]
     if folder is None:
@@ -1248,8 +1818,8 @@ def run_audit(st, d, act=True):
         for seg in segments(path, d):
             job = seg["job"]
             leaks = []
-            for name, inp in seg["uses"]:
-                leaks += use_leaks(st, d, job, name, inp)
+            for name, inp, cwd in seg["uses"]:
+                leaks += use_leaks(st, d, job, name, inp, cwd)
             for kind, what in leaks:
                 key = (path.name, job, kind, what)
                 if key not in seen:
@@ -1277,9 +1847,11 @@ def run_audit(st, d, act=True):
                     voided.append(job)
     notes = []
     if new:
-        notes.append("audit: " + "; ".join(f"{x['job']} ({x['who']}) {x['kind']} {x['what']}" for x in new))
+        notes.append("audit: " + "; ".join(f"{ledger_job(x['job'])} ({x['who']}) {x['kind']} "
+                                           f"{ledger_what(x['what'])}" for x in new))
     if voided:
-        notes.append(f"audit: verdict(s) of {', '.join(voided)} taken back (the judge read outside its view). "
+        notes.append(f"audit: verdict(s) of {', '.join(voided)} taken back (the audit saw the judge read outside "
+                     "its view). "
                      "Run that judge again: it is listed below. Tell the user in one line.")
     return "\n".join(notes) or None
 
@@ -1318,7 +1890,7 @@ def cmd_audit(a):
     print(f"audit: transcripts in {au['folder']}")
     print(f"leaks: {len(au['leaks'])}")
     for x in au["leaks"]:
-        print(f"  {x['job']} ({x['who']}): {x['kind']} {x['what']}")
+        print(f"  {ledger_job(x['job'])} ({x['who']}): {x['kind']} {ledger_what(x['what'])}")
     print(f"verdicts taken back: {', '.join(v['job'] for v in au['voided']) or 'none'}")
     vc = verdict_check(st)
     if vc:
@@ -1355,7 +1927,9 @@ def total(sc):
 
 
 def decide(scores, pick, standing):
-    """The winner from the scores: fatal rule, total, fewer standing attacks, correctness, judge's pick."""
+    """The winner from the scores: fatal rule, total, fewer standing attacks, correctness, then the judge's pick.
+    None when all of those tie and the pick names neither of the two: the caller says what a tie means. It never
+    falls to the order of the pair, which would favour whichever solution the judge saw as X."""
     ids = list(scores)
     def key(x):
         sc = scores[x]
@@ -1364,66 +1938,110 @@ def decide(scores, pick, standing):
     a, b = ids
     ka, kb = key(a), key(b)
     if ka == kb:
-        return pick if pick in ids else a
+        return pick if pick in ids else None
     return a if ka > kb else b
 
 
+def kind_of(v):
+    """A value's JSON type for an error message. Never the value itself: it is a judge's text."""
+    return {dict: "an object", list: "a list", str: "a string", bool: "true or false", type(None): "null"}.get(
+        type(v), f"the number {v}")
+
+
 def check_scores(scores, ids):
+    """Stops (exit 2, one line) unless the scores are {id: {criterion: 0 to 10}} for both ids. Returns those two."""
+    if not isinstance(scores, dict):
+        die(f"scores must be an object with {' and '.join(ids)}, got {kind_of(scores)}")
     for x in ids:
         if x not in scores:
             die(f"scores for {x} missing")
+        if not isinstance(scores[x], dict):
+            die(f"scores for {x} must be an object with the five criteria, got {kind_of(scores[x])}")
         for k in WEIGHTS:
             v = scores[x].get(k)
             if not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 <= v <= 10:
-                die(f"{x}.{k} must be a number from 0 to 10, got {v!r}")
+                die(f"{x}.{k} must be a number from 0 to 10, got {kind_of(v)}")
         scores[x]["fatal"] = as_bool(scores[x].get("fatal", False)) is True
+    return {x: scores[x] for x in ids}
+
+
+def pick_of(v, ids):
+    """The judge's pick as one of ids, or None when it is left out or names neither (`X or Y` names neither).
+    Anything but a string or null is a malformed reply."""
+    p = v.get("pick")
+    if p is None:
+        return None
+    if not isinstance(p, str):
+        die(f"pick must be {' or '.join(ids)}, got {kind_of(p)}")
+    m = re.fullmatch(r"\W*(?:(?:solution|version)\s+)?(\w)\W*", p, re.I)
+    return m.group(1).upper() if m and m.group(1).upper() in ids else None
 
 
 def to_letters(v, labels):
-    """A judge's reply in X/Y labels, turned into competitor letters. A reply already in letters stays."""
-    sc = v.get("scores")
+    """A judge's reply in X/Y labels, turned into competitor letters, with its pick checked. A reply already in
+    letters keeps them."""
+    v, sc = dict(v), v.get("scores")
     if not isinstance(sc, dict) or not set(sc) <= set(LABELS):
+        v["pick"] = pick_of(v, list(labels.values()))
         return v
-    v = dict(v)
     v["scores"] = {labels[k]: s for k, s in sc.items()}
     for key in ("survived", "standing"):
         if isinstance(v.get(key), dict):
             v[key] = {labels.get(k, k): s for k, s in v[key].items()}
-    if v.get("pick") in labels:
-        v["pick"] = labels[v["pick"]]
+    v["pick"] = labels.get(pick_of(v, list(LABELS)))
     return v
 
 
-def keep_old(st, d, job, why):
-    """`verdict --rerun`: the old verdict moves aside and the ledger counts the re-run."""
-    vp = d / "verdicts" / f"{job}.json"
-    k = 1 + sum(1 for r in st["reruns"] if r["job"] == job)
-    if vp.exists():
-        vp.replace(d / "verdicts" / f"{job}.rerun{k}.json")
-    st["reruns"].append({"job": job, "why": str(why)[:120]})
+# Fields of a verdict that the script sets: a judge's reply cannot bring its own.
+OWN_KEYS = ("auto", "note", "tie", "kept", "map", "labels", "pair", "winner", "loser", "totals", "words", "reply",
+            "rejects_checked", "rejects_wrong")
+TIE = ("the two tie on every rule (fatal flaw, total, attacks still standing, correctness) and the reply has no "
+       "pick that names one of them. Nothing is recorded: give this judge a fresh run.")
 
 
-def refuse_twice(st, d, job, rerun):
-    """A job has one verdict. A second needs --rerun with the reason, and the first is kept aside."""
+def old_verdict(d, job, rerun):
+    """A job has one verdict. True when one is on file and --rerun says why it is replaced; stops when one is on
+    file and --rerun is missing. Nothing moves here: the old file is kept aside only once the new reply is good."""
+    vp = Path(inside(d / "verdicts" / f"{job}.json", d))
+    if not vp.exists() or is_no_output(vp):
+        return False
+    if not rerun:
+        die(f"{job} already has a verdict. To replace it, say why: verdict {job} --rerun \"<reason>\". "
+            "Never re-run a judge to get a different winner.")
+    return True
+
+
+def record(st, d, job, v, again, why):
+    """Write a verdict that passed every check, and save the state. With --rerun the old verdict moves aside
+    first and the ledger counts the re-run. A reply that fails a check never gets here, so it changes nothing."""
     vp = d / "verdicts" / f"{job}.json"
-    if vp.exists() and not is_no_output(vp):
-        if not rerun:
-            die(f"{job} already has a verdict. To replace it, say why: verdict {job} --rerun \"<reason>\". "
-                "Never re-run a judge to get a different winner.")
-        keep_old(st, d, job, rerun)
+    if again:
+        k = 1 + sum(1 for r in st["reruns"] if r["job"] == job)
+        Path(inside(vp, d)).replace(inside(d / "verdicts" / f"{job}.rerun{k}.json", d))
+        st["reruns"].append({"job": job, "why": str(why)[:120]})
+    write_text(vp, json.dumps(v, indent=2), d)
+    save(st, d)
 
 
 def cmd_verdict(a):
     st, d = load()
     v = parse_json(sys.stdin.read())
     reply = json.loads(json.dumps(v))     # the judge's reply as received, for the audit
+    for k in OWN_KEYS:
+        v.pop(k, None)
     if a.match in ("final", "check"):
         if st["phase"] != a.match:
             die(f"not in the {a.match} phase (phase is {st['phase']})")
-        refuse_twice(st, d, a.match, a.rerun)
-        check_scores(v.get("scores", {}), ["X", "Y"])
-        w = decide(v["scores"], v.get("pick"), {})
-        v.update(winner=w, totals={x: total(v["scores"][x]) for x in ("X", "Y")}, reply=reply)
+        again = old_verdict(d, a.match, a.rerun)
+        sc = check_scores(v.get("scores"), ["X", "Y"])
+        v["pick"] = pick_of(v, ["X", "Y"])
+        w = decide(sc, v["pick"], {})
+        tie = w is None
+        if tie and a.match == "final":
+            die(f"final: {TIE}")
+        if tie:     # the harvest check: a revision that scores the same is not worse, so it goes out
+            w = next(lab for lab, role in st["check"]["map"].items() if role == "after")
+        v.update(winner=w, totals={x: total(sc[x]) for x in ("X", "Y")}, reply=reply)
         lo = "Y" if w == "X" else "X"
         if a.match == "final":
             v["map"] = st["final_map"]
@@ -1431,15 +2049,16 @@ def cmd_verdict(a):
             print(f"FINAL {st['final_map'][w]} wins {v['totals'][w]}-{v['totals'][lo]}")
         else:
             m = st["check"]["map"]
-            rejects = [r for r in (v.get("rejects") or []) if isinstance(r, dict)]
-            v.update(map=m, kept=m[w] == "after", rejects_checked=len(rejects),
+            rejects = [r for r in (v.get("rejects") or []) if isinstance(r, dict)] \
+                if isinstance(v.get("rejects"), list) else []
+            v.update(map=m, kept=m[w] == "after", tie=tie, rejects_checked=len(rejects),
                      rejects_wrong=sum(1 for r in rejects if as_bool(r.get("right")) is False))
             st["check"].update(verdict=v, ran=True, kept=v["kept"], why=None)
-            print(f"CHECK {m[w]} wins {v['totals'][w]}-{v['totals'][lo]}: "
-                  + ("the revision goes out." if v["kept"] else "the judged solution stands.")
+            print(f"CHECK {'a tie' if tie else m[w] + ' wins'} {v['totals'][w]}-{v['totals'][lo]}: "
+                  + ("the revision goes out" + (" (it is not worse)." if tie else ".") if v["kept"] else
+                     "the judged solution stands.")
                   + f" {v['rejects_wrong']} of {v['rejects_checked']} rejection(s) judged wrong.")
-        (d / "verdicts" / f"{a.match}.json").write_text(json.dumps(v, indent=2))
-        save(st, d)
+        record(st, d, a.match, v, again, a.rerun)
         return
     if st["phase"] != "judge":
         die(f"not in a judge phase (phase is {st['phase']})")
@@ -1449,28 +2068,29 @@ def cmd_verdict(a):
     mid = swap if is_swap else a.match
     if mid not in names:
         die(f"unknown match {a.match}; this round has {sorted(names) + ([f'{swap}-swap'] if swap else [])}")
-    refuse_twice(st, d, a.match, a.rerun)
+    again = old_verdict(d, a.match, a.rerun)
     p, q = names[mid][::-1] if is_swap else names[mid]
     labels = label_map(st, a.match)
     v = to_letters(v, labels)
-    check_scores(v.get("scores", {}), [p, q])
+    sc = check_scores(v.get("scores"), [p, q])
     for key in ("survived", "standing"):
         v[key] = {x: by_letter(v, key, x) for x in (p, q)}
-    w = decide({p: v["scores"][p], q: v["scores"][q]}, v.get("pick"), v["standing"])
+    w = decide(sc, v["pick"], v["standing"])
+    if w is None:
+        die(f"{a.match}: {TIE}")
     v.update(match=a.match, pair=[p, q], winner=w, loser=q if w == p else p,
-             totals={p: total(v["scores"][p]), q: total(v["scores"][q])},
+             totals={p: total(sc[p]), q: total(sc[q])},
              same_conclusion=as_bool(v.get("same_conclusion")),
              words={x: words_of(st["sol"][x]) for x in (p, q)}, labels=labels, reply=reply)
-    if v.get("pick") not in (None, w):
+    if v["pick"] not in (None, w):
         v["note"] = f"judge picked {v['pick']}, scores decided {w}"
-    (d / "verdicts" / f"{a.match}.json").write_text(json.dumps(v, indent=2))
     if is_swap:
         st["swap"]["verdict"] = v
-        save(st, d)
+        record(st, d, a.match, v, again, a.rerun)
         print(f"SWAP {mid} recorded: winner {w}. Only the first verdict counts.")
     else:
         st["verdicts"][a.match] = v
-        save(st, d)
+        record(st, d, a.match, v, again, a.rerun)
         print(f"WINNER {w} {v['totals'][w]}-{v['totals'][v['loser']]}" + (f" ({v['note']})" if "note" in v else ""))
     if v["same_conclusion"] is None:
         print("note: same_conclusion is missing or not true/false. Recorded as unknown.")
@@ -1509,8 +2129,8 @@ def cmd_give_up(a):
         die(f"{a.job} is a {j['role'].replace('_', ' ')}: never given up. Give it a third, fresh run.")
     wrote = []
     for o in j["outs"]:
-        if not filled(o):
-            Path(o).write_text(NO_OUTPUT + "\n")
+        if not filled(inside(o, d)):
+            write_text(o, NO_OUTPUT + "\n", d)
             wrote.append(rel(st, o))
     st["no_output"][a.job] = str(a.why)[:120]
     save(st, d)
@@ -1617,9 +2237,10 @@ def run_agents(st, f):
         if tok is None:
             continue
         fallback = (st["models"]["competitors"][key] if role == "competitor" else st["models"]["roles"][role])["model"]
+        status = str(ag.get("status") or "?")
         out[str(ag["id"])] = {"role": role, "key": key, "description": str(ag.get("description") or "")[:80],
                               "model": family(ag.get("model"), fallback), "startedAt": t0,
-                              "status": str(ag.get("status") or "?"), "tokens": tok}
+                              "status": status if re.fullmatch(r"[a-z_-]{1,20}", status) else "?", "tokens": tok}
     return out
 
 
@@ -1688,7 +2309,8 @@ def usage_summary(st):
         b["cost_usd"] = round(b["cost_usd"], 4)
     seen = {x["label"] for x in rows}
     total = {k: sum(b["tokens"][k] for b in by_role.values()) for k in TOKEN_KINDS}
-    return {"source": "agent-radar", "session": r.get("session"), "agents": rows, "by_role": by_role,
+    session = r.get("session") if re.fullmatch(SESSION_ID, str(r.get("session"))) else None
+    return {"source": "agent-radar", "session": session, "agents": rows, "by_role": by_role,
             "tokens": total, "total": sum(total.values()),
             "cost_usd_estimate": round(sum(b["cost_usd"] for b in by_role.values()), 4),
             "missing": [x for x in expected_agents(st) if x not in seen],
@@ -1803,9 +2425,9 @@ def cmd_blind(a):
     first, second = sorted(fin)
     x_first = random.Random(f"{st['seed']}-blind").random() < 0.5
     st["blind_map"] = {"X": first, "Y": second} if x_first else {"X": second, "Y": first}
-    (d / "blind").mkdir(exist_ok=True)
+    Path(inside(d / "blind", d)).mkdir(exist_ok=True)
     for label, x in st["blind_map"].items():
-        (d / "blind" / f"{label}.md").write_text(Path(fin[x]).read_text())
+        write_text(d / "blind" / f"{label}.md", Path(fin[x]).read_text(), d)
     save(st, d)
     print(f"X {d / 'blind' / 'X.md'}\nY {d / 'blind' / 'Y.md'}")
     print("The two finalists as the last judge saw them, in seeded order. Show the person both BEFORE the "
@@ -1819,6 +2441,7 @@ def cmd_winner(a):
     w = st["alive"][0]
     c = st["cards"][w]
     m = st["models"]["competitors"][w]
+    print(finale(st, d))
     print(f"champion {w}: {c['lens']['name']} + {c['workflow']['name']} + {c['priority']['name']} "
           f"({m['model']} {m['effort']})")
     print(f"solution {st['sol'][w]}")
@@ -1839,7 +2462,9 @@ def cmd_winner(a):
         out = h.get("outcome") or ("failed" if h["kept_previous"] else "revised")
         print(f"harvest: {h['items']} attack(s) still standing across the run; conceded {h['conceded']}, "
               f"rejected {h['rejected']}" + {"revised": ".", "no_change": ". NO CHANGE: the judged solution stands.",
-                                              "failed": ". NO OUTPUT: the judged solution stands."}[out])
+                                              "failed": ". NO OUTPUT: the judged solution stands.",
+                                              "too_short": f". The champion wrote {TOO_SHORT}: the judged solution "
+                                                           "stands."}[out])
         ck = st["check"]
         cv = ck.get("verdict")
         if cv:
@@ -1875,13 +2500,91 @@ def swap_result(st):
     sv, first = s.get("verdict"), st["verdicts"].get(s["match"])
     if not sv or not first:
         return {"ran": False, "match": s["match"], "why": "no output"}
+    same = sv.get("same_conclusion")
     return {"ran": True, "match": s["match"], "agree": sv["winner"] == first["winner"],
-            "same_conclusion": sv.get("same_conclusion")}
+            "same_conclusion": same if isinstance(same, bool) else None}
 
 
-def ledger_record(st, d, a):
-    """One metadata-only line: ids, models, scores, counts, hashes and the person's own words. Never a
-    solution, attack, defense, judge reason or anything from the task's files."""
+TITLES = ("Comeback", "Giant-slayer", "Flawless", "Photo finish", "Undefeated", "Last one standing")
+PHOTO_FINISH = 5     # points of the 100
+
+
+def title_of(rec):
+    """(title, why in one line) for a run's champion, from its ledger record (or from `run_record`, before the
+    run is rated). For fun: it changes nothing. The first rule that holds, in this order:
+    Comeback: the swap judge gave one of its matches to the opponent, or it won a match with the lower total
+        (the fatal rule beat the total).
+    Giant-slayer: it ran on Sonnet and the one it beat in the last match ran on Opus.
+    Flawless: no attack was left standing against it in any match it won.
+    Photo finish: it won the last match by under PHOTO_FINISH points.
+    Undefeated: none of the above, and it did not lose the final check to the rejected answer.
+    Last one standing: it lost that final check, or no judge ever scored it (every match had one solution).
+    A match decided without a judge (auto) counts for none of the rules."""
+    ch, matches = rec.get("champion"), rec.get("matches") or []
+    won = [m for m in matches if m.get("winner") == ch and not m.get("auto")]
+    last = matches[-1] if matches and matches[-1] in won else None
+
+    def other(m):
+        return next((x for x in m.get("pair") or [] if x != ch), None)
+
+    def lead(m):
+        t = m.get("totals") or {}
+        mine, theirs = t.get(ch), t.get(other(m))
+        return mine - theirs if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)) else None
+
+    def model(m, x):
+        return (m.get("models") or {}).get(x) or ((rec.get("competitors") or {}).get(x) or {}).get("model")
+
+    swap, final = rec.get("swap") or {}, rec.get("final") or {}
+    if swap.get("ran") and swap.get("agree") is False and any(m.get("id") == swap.get("match") for m in won):
+        return TITLES[0], "The swap judge gave one of its matches to the other side."
+    if any(lead(m) is not None and lead(m) < 0 for m in won):
+        return TITLES[0], "It won a match with the lower total: the other answer had a fatal flaw."
+    if last and model(last, ch) == "sonnet" and model(last, other(last)) == "opus":
+        return TITLES[1], "On Sonnet, it beat an Opus gladiator in the last match."
+    if won and not any((m.get("standing") or {}).get(ch) for m in won):
+        return TITLES[2], "No attack was left standing against it in any match."
+    if last and lead(last) is not None and lead(last) < PHOTO_FINISH:
+        return TITLES[3], f"It won the last match by under {PHOTO_FINISH} points."
+    if won and final.get("winner") != "baseline":
+        return TITLES[4], "Every verdict went its way."
+    return TITLES[5], ("The rejected answer scored higher in the final check." if final.get("winner") == "baseline"
+                       else "No judge scored its matches.")
+
+
+def finale(st, d):
+    """The card `winner` opens with: the champion, its strategy card, model and effort, the title it earned, the
+    matches it won, and the last match's scores by rubric criterion. Plain text, for a terminal or a code block.
+    It holds letters, card names and numbers only: nothing a judge or a competitor wrote."""
+    w, bar = st["alive"][0], "=" * 60
+    c, m = st["cards"][w], st["models"]["competitors"][w]
+    title, why = title_of(run_record(st, d))
+    road = []
+    for mid, _, _, v in judged(st):
+        if v["winner"] == w:
+            t = v.get("totals") or {}
+            road.append(f"{mid} beat {v['loser']}" + (f" {t[w]}-{t[v['loser']]}" if w in t and v["loser"] in t
+                                                      else " (no judge)"))
+    lines = [bar, "GAUNTLET FINALE", f"CHAMPION {w}: {title}", why,
+             f"card   {c['lens']['name']} + {c['workflow']['name']} + {c['priority']['name']}",
+             f"model  {m['model']} {m['effort']}", f"road   {'; '.join(road) or 'no match'}", ""]
+    mid = max(st["verdicts"], key=mkey, default=None)
+    v = st["verdicts"].get(mid) or {}
+    lo, sc = v.get("loser"), v.get("scores") or {}
+    if v.get("auto") or w not in sc or lo not in sc:
+        lines.append(f"last match {mid}: no judge ({lo} had no solution)" if v else "no match was played")
+    else:
+        lines.append(f"{'last match ' + mid:<22}{'weight':>6}{w:>7}{lo:>7}")
+        lines += [f"{k:<22}{wt:>6}{sc[w][k]:>7g}{sc[lo][k]:>7g}" for k, wt in WEIGHTS.items()]
+        lines.append(f"{'total (0 to 100)':<22}{'':>6}{v['totals'][w]:>7}{v['totals'][lo]:>7}")
+    return "\n".join(lines + [bar])
+
+
+def run_record(st, d):
+    """The facts of a run, metadata only: ids, models, scores, counts and hashes. Never a solution, an attack, a
+    defense, a judge's reason or anything from the task's files. Text that a judge or a sub-agent wrote cannot
+    get in through a field either: each one is a number, true or false, a letter, one of the script's own names
+    or null (a pick that is not one of the pair is null; a file name a sub-agent made up is cut to its folder)."""
     champ, comp = st["alive"][0], st["models"]["competitors"]
     competitors = {x: {"lens": c["lens"]["id"], "workflow": c["workflow"]["id"], "priority": c["priority"]["id"],
                        "model": comp[x]["model"], "effort": comp[x]["effort"], "out_round": st["eliminated"].get(x)}
@@ -1900,14 +2603,16 @@ def ledger_record(st, d, a):
         if not v.get("auto") and words.get(w) is not None and words.get(lo) is not None and words[w] != words[lo]:
             longer = words[w] > words[lo]
         tot = v.get("totals", {})
+        same = v.get("same_conclusion")
         matches.append({
-            "id": mid, "round": rnd, "pair": [p, q], "winner": w, "auto": bool(v.get("auto")),
+            "id": mid, "round": rnd, "pair": [p, q], "winner": w, "auto": v.get("auto") is True,
             "models": {x: comp[x]["model"] for x in (p, q)}, "efforts": {x: comp[x]["effort"] for x in (p, q)},
-            "pick": v.get("pick"), "margin": round(abs(tot[p] - tot[q]), 1) if p in tot and q in tot else None,
+            "pick": v.get("pick") if v.get("pick") in (p, q) else None,
+            "margin": round(abs(tot[p] - tot[q]), 1) if p in tot and q in tot else None,
             "scores": {x: {k: sc[x][k] for k in WEIGHTS} for x in (p, q) if x in sc},
             "fatal": {x: bool(sc[x].get("fatal")) for x in (p, q) if x in sc},
             "totals": v.get("totals", {}), "words": {x: words.get(x) for x in (p, q)}, "longer_won": longer,
-            "attacks": attacks, "standing": standing, "same_conclusion": v.get("same_conclusion"),
+            "attacks": attacks, "standing": standing, "same_conclusion": same if isinstance(same, bool) else None,
         })
     final = None
     f = st.get("final")
@@ -1925,28 +2630,35 @@ def ledger_record(st, d, a):
                      rejects_checked=cv["rejects_checked"], rejects_wrong=cv["rejects_wrong"])
     harvest = {k: v for k, v in (st.get("harvest") or {}).items() if k != "path"} if st.get("harvest") else None
     au = st["audit"]
-    pick = None
-    if a.pick:
-        x = st["blind_map"][a.pick]
-        pick = {"pick": a.pick, "letter": x, "is_champion": x == champ}
     return {
-        "date": time.strftime("%Y-%m-%d"), "run": run_id(st), "seed": st["seed"], "n": st["n"],
+        "run": run_id(st), "seed": st["seed"], "n": st["n"],
         "task_type": st["task_type"], "baseline": st["baseline"],
         "models": {"mode": st["models"]["mode"],
                    **{r: st["models"]["roles"][r] for r in ("judge", "swap_judge", "harvest_check", "final")}},
         "champion": champ, "competitors": competitors, "matches": matches, "standing_by_type": standing_total,
         "swap": swap_result(st), "harvest": harvest, "check": check, "final": final,
         "audit": {"available": au.get("available"),
-                  "leaks": [{k: x[k] for k in ("job", "who", "kind", "what")} for x in au["leaks"]],
+                  "leaks": [{"job": ledger_job(x["job"]), "who": x["who"], "kind": x["kind"],
+                             "what": ledger_what(x["what"])} for x in au["leaks"]],
                   "voided": [x["job"] for x in au["voided"]]},
         "verdict_check": verdict_check(st), "reruns": [r["job"] for r in st["reruns"]],
         "restarts": st["restarts"], "no_output": sorted(st["no_output"]), "integrity": st["integrity"],
-        "task_sha": st.get("task_sha"),
-        "user": {"verdict": a.verdict, "missing": a.missing, "note": a.note, "blind_offered": bool(st.get("blind_map")),
-                 "blind_pick": pick},
+        "short_revisions": st["short"], "task_sha": st.get("task_sha"),
         "jobs": [{"id": j, **meta, "context_tokens": st["tokens"].get(j)} for j, meta in st["jobmeta"].items()],
-        "usage": usage_summary(st), "versions": st["versions"], "sample": bool(a.sample),
+        "usage": usage_summary(st), "versions": st["versions"],
     }
+
+
+def ledger_record(st, d, a):
+    """One ledger line: the run's facts (`run_record`), the date, and the person's own verdict and words."""
+    pick = None
+    if a.pick:
+        x = st["blind_map"][a.pick]
+        pick = {"pick": a.pick, "letter": x, "is_champion": x == st["alive"][0]}
+    return {"date": time.strftime("%Y-%m-%d"), **run_record(st, d),
+            "user": {"verdict": a.verdict, "missing": a.missing, "note": a.note,
+                     "blind_offered": bool(st.get("blind_map")), "blind_pick": pick},
+            "sample": bool(a.sample)}
 
 
 def read_ledger():
@@ -1978,12 +2690,12 @@ def cmd_rate(a):
     elif rec["usage"]["missing"]:
         print(f"note: real usage is missing for {len(rec['usage']['missing'])} agent(s): "
               f"{', '.join(rec['usage']['missing'])}")
+    hint = " If the sandbox blocked it, run rate again with the sandbox off."
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as fh:
-            fh.write(json.dumps(rec) + "\n")
     except OSError as err:
-        die(f"cannot write {path}: {err}. If the sandbox blocked it, run rate again with the sandbox off.")
+        die(f"cannot write {path}: {err}.{hint}")
+    write_text(path, json.dumps(rec) + "\n", path.parent, append=True, hint=hint)
     st["rated"] = True
     save(st, d)
     print(f"rated {run_id(st)}: {a.verdict}" + (" (sample: history leaves it out)" if a.sample else "")
@@ -2063,6 +2775,58 @@ def context_of(j):
     return j.get("context_tokens", j.get("tokens"))
 
 
+def hall_of_fame(recs):
+    """Champions by strategy card (its lens) and by model, each with its wins, the runs it entered and its
+    current streak (the wins in a row up to its latest run), the titles earned, and every champion. All of it
+    is worked out from the ledger lines in their order: nothing here is stored. Models count only in runs where
+    both models fought."""
+    cards, models, titles, champions = {}, {}, {}, []
+
+    def count(table, key, won):
+        e = table.setdefault(key, {"wins": 0, "entered": 0, "streak": 0})
+        e["entered"] += 1
+        e["wins"] += int(won)
+        e["streak"] = e["streak"] + 1 if won else 0
+
+    def model_of(c):
+        return f"{c['model']} {c['effort']}"
+
+    for r in recs:
+        comp = r.get("competitors") or {}
+        c = comp.get(r.get("champion"))
+        if c is None:
+            continue
+        for lens in sorted({x["lens"] for x in comp.values()}):
+            count(cards, lens, lens == c["lens"])
+        if len({x["model"] for x in comp.values()}) > 1:
+            for name in sorted({model_of(x) for x in comp.values()}):
+                count(models, name, name == model_of(c))
+        title = title_of(r)[0]
+        titles[title] = titles.get(title, 0) + 1
+        champions.append({"run": r.get("run"), "date": r.get("date"), "letter": r["champion"], "title": title,
+                          "card": f"{c['lens']} + {c['workflow']} + {c['priority']}", "model": model_of(c)})
+    return {"cards": cards, "models": models, "titles": titles, "champions": champions}
+
+
+def print_fame(recs, last):
+    fame = hall_of_fame(recs)
+    print(f"hall of fame ({len(fame['champions'])} champion(s); streak: the wins in a row up to the latest run "
+          "it entered; for fun):")
+
+    def table(head, rows):
+        ranked = sorted(rows.items(), key=lambda kv: (-kv[1]["wins"], -kv[1]["streak"], kv[0]))
+        print_table([(head, "wins", "entered", "streak")] + [(k, e["wins"], e["entered"], e["streak"]) for k, e in ranked])
+
+    table("card (lens)", fame["cards"])
+    if fame["models"]:
+        print("  in runs where both models fought (not a basis for the model default):")
+        table("model", fame["models"])
+    print("  titles: " + ", ".join(f"{k} {n}" for k, n in fame["titles"].items()))
+    print(f"  champions (last {min(last, len(fame['champions']))}):")
+    for c in fame["champions"][-last:]:
+        print(f"  {c['date']}  {c['run']}  {c['letter']}  {c['card']}  ({c['model']})  {c['title']}")
+
+
 def cmd_history(a):
     path, recs = read_ledger()
     samples = sum(bool(r.get("sample")) for r in recs)
@@ -2081,6 +2845,9 @@ def cmd_history(a):
         recs = [r for r in recs if r["_v"] in keep]
         if not recs:
             die(f"no runs with version label(s) {a.version}")
+    if a.fame:
+        print_fame(recs, a.last)
+        return
     shown = sorted({r["_v"] for r in recs}, key=lambda s: int(s[1:]))
     print(f"gauntlet history: {len(recs)} rated run(s), version set(s) {', '.join(shown)}. Ledger {path}")
     if samples:
@@ -2197,6 +2964,8 @@ def cmd_history(a):
     if st_types:
         print("attacks still standing, by type: "
               + ", ".join(f"{k} {n}" for k, n in sorted(st_types.items(), key=lambda kv: -kv[1])))
+    print()
+    print_fame(recs, a.last)
 
 
 def main(argv=None):
@@ -2259,9 +3028,16 @@ def main(argv=None):
     s.add_argument("--version", help="only these version labels, for example v2 or v1,v2")
     s.add_argument("--all", action="store_true", help="include sample runs")
     s.add_argument("--context", action="store_true", help="also show the mean context size per job (not usage)")
+    s.add_argument("--fame", action="store_true", help="only the hall of fame: champions, streaks and titles")
     s.set_defaults(fn=cmd_history)
     a = p.parse_args(argv)
-    a.fn(a)
+    global _UNLOCK
+    try:
+        a.fn(a)
+    finally:
+        if _UNLOCK is not None:     # give the run's lock back, however the command ended
+            _UNLOCK()
+            _UNLOCK = None
 
 
 if __name__ == "__main__":
