@@ -33,6 +33,7 @@ const SURFACES = ['terminal', 'desktop'] as const
 
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 6,
   bodyColumns: 100,
@@ -49,7 +50,11 @@ const PANE = {
   view: {},
 } as const
 
+/** The person named the mods folder: the scan lists it, and reads the plugin registry beside it, wherever the home folder is. */
 const OPTIONS = { options: { modsDir: '/mods' } }
+
+/** One row of the engine's own plugin list. */
+type Listed = { name: string; scope: string; state: 'enabled' | 'disabled' | 'failed' }
 
 // ---------------------------------------------------------------------------
 // The stand-in engine
@@ -67,6 +72,8 @@ type World = {
   writes: string[]
   /** Every path the dock read. */
   reads: string[]
+  /** Every folder the dock listed. */
+  lists: string[]
   /** File path → text. A folder exists while a file lies under it. */
   files: Record<string, string>
   /** Folders that exist with nothing in them. */
@@ -79,6 +86,10 @@ type World = {
   registered: string[]
   /** True while every `fs.list` fails. */
   isListFailing: boolean
+  /** What `$.env.get` answers by name; a name not here is unset. */
+  env: Record<string, string>
+  /** The engine's own plugin list (`engine.plugins` in `$.state`), or undefined where the host serves none. */
+  plugins: Listed[] | undefined
   /** How many times the band was drawn: the dock's hook asks the engine beneath for its band each time. */
   bandDraws: number
 }
@@ -92,14 +103,14 @@ const command = (name: string, plugin: string): CommandInfo => ({ name, descript
  * Two session folders: agent-radar twice, a placeholder that is hidden by default, a mod nobody loaded (`notes`, with the
  * files a real mod has, among them ones a copy leaves out) and one that holds a single manifest.
  */
-function fixture(): Pick<World, 'files' | 'roots'> {
-  const path = (session: string, mod: string): string => `/mods/${session}/${mod}/.claude-plugin/plugin.json`
-  const notes = (rest: string): string => `/mods/s2/notes/${rest}`
+function fixture(mods = '/mods'): Pick<World, 'files' | 'roots'> {
+  const path = (session: string, mod: string): string => `${mods}/${session}/${mod}/.claude-plugin/plugin.json`
+  const notes = (rest: string): string => `${mods}/s2/notes/${rest}`
 
   return {
-    roots: ['/mods'],
+    roots: [mods],
     files: {
-      '/mods/.DS_Store': '',
+      [`${mods}/.DS_Store`]: '',
       [path('s1', 'agent-radar')]: manifest('agent-radar', '0.3.0', 'Skills band and a subagent pane.'),
       [path('s1', 'usage-meter')]: manifest('usage-meter', '0.1.0', 'Tokens and cost.'),
       [path('s2', 'agent-radar')]: manifest('agent-radar', '0.2.0'),
@@ -126,29 +137,43 @@ function engine(on: On, setup: Partial<World> = {}): World {
     toasts: [],
     writes: [],
     reads: [],
+    lists: [],
     unreadable: [],
     ...fixture(),
     commands: [command('radar', 'agent-radar'), command('meter', 'usage-meter')],
     registered: [],
     isListFailing: false,
+    env: {},
+    plugins: undefined,
     bandDraws: 0,
     ...setup,
   }
+  mock.env(on, world.env)
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  // A Windows path is written with backslashes all through, any other with slashes.
+  const under = (dir: string): string => `${dir}${dir.includes('\\') ? '\\' : '/'}`
   on('fs.list', (_$, e) => {
-    if (world.isListFailing) throw new Error('ENOENT')
-    const prefix = `${e.path}/`
+    const dir = e.path ?? ''
+    world.lists.push(dir)
+    if (world.isListFailing) throw new Error('EACCES')
+    const prefix = under(dir)
     const seen = new Map<string, 'dir' | 'file'>()
     for (const path of Object.keys(world.files)) {
       if (!path.startsWith(prefix)) continue
-      const parts = path.slice(prefix.length).split('/')
+      const parts = path.slice(prefix.length).split(prefix.slice(-1))
       seen.set(parts[0] ?? '', parts.length > 1 ? 'dir' : 'file')
     }
-    if (seen.size === 0 && !world.roots.includes(e.path)) throw new Error('ENOENT')
+    if (seen.size === 0 && !world.roots.includes(dir)) throw new Error('ENOENT')
 
     return { value: [...seen].map(([name, kind]) => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })) }
   })
+  on('fs.exists', (_$, e) => ({
+    value: world.roots.includes(e.path) || Object.keys(world.files).some(path => path === e.path || path.startsWith(under(e.path))),
+  }))
+  on('state.get', { plugin: 'engine', key: 'plugins' }, () => ({
+    value: { value: world.plugins, version: world.plugins === undefined ? 0 : 1 },
+  }))
   on('fs.read', (_$, e) => {
     world.reads.push(e.path)
     const text = world.files[e.path]
@@ -236,8 +261,26 @@ const NEIGHBOUR: Plugin = {
 const WITH_NEIGHBOUR = { ...OPTIONS, plugins: [NEIGHBOUR] }
 
 /**
- * A mod that holds the band above the prompt the way agent-radar does: it sits outside the dock and draws its own tree
- * without asking the plugins beneath, so the dock's band is never drawn while it has something to show.
+ * A mod with a band of its own, the way agent-radar and usage-meter have one. The band is one row to a plugin: this hook
+ * answers its own row and no other, so the dock's row stays, even with this mod outside the dock.
+ */
+const BAND_NEIGHBOUR: Plugin = {
+  name: 'band-neighbour',
+  tier: 'prepend',
+  register: on => {
+    on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+      const { Text } = $.ui.resolve(e)
+
+      return h(Text, null, 'NEIGHBOUR BAND') as never
+    })
+  },
+}
+
+const WITH_BAND_NEIGHBOUR = { ...OPTIONS, plugins: [BAND_NEIGHBOUR] }
+
+/**
+ * A mod that holds the whole band above the prompt: it sits outside the dock, draws its own row and arranges the band
+ * (`AbovePromptList`) to pass on that row alone, so the dock's row is never drawn while it has something to show.
  */
 const BAND_HOG: Plugin = {
   name: 'band-hog',
@@ -248,6 +291,9 @@ const BAND_HOG: Plugin = {
 
       return h(Text, null, 'HOG BAND') as never
     })
+    on('ui.render', { component: 'AbovePromptList' }, (_$, e, next) =>
+      next({ ...e, props: { ...e.props, rows: e.props.rows.filter(row => row.plugin === 'band-hog') } }),
+    )
   },
 }
 
@@ -652,6 +698,16 @@ describe('the dock', () => {
         await ui.unmount()
       })
 
+      test('another mod with a band of its own leaves the dock band in place', WITH_BAND_NEIGHBOUR, async ($, on) => {
+        const world = engine(on)
+        await start($, world)
+        const band = await $.ui.mount({ plugin: 'mod-dock', surface, component: 'AbovePrompt', props: BAND })
+        expect(await band.find({ type: 'Text', text: /NEIGHBOUR BAND/ })).toBeDefined()
+        expect(await band.find({ type: 'Select', key: 'mods' })).toBeDefined()
+        expect(await band.find({ type: 'Text', text: /^5 mods · 3 active · 2 not loaded$/ })).toBeDefined()
+        await band.unmount()
+      })
+
       test('another mod that holds the band hides the dock band, and the footer button and pane still reach every mod', WITH_HOG, async ($, on) => {
         const world = engine(on)
         await start($, world)
@@ -1017,5 +1073,247 @@ describe('the dock', () => {
     await ui.press({ key: 'chips' })
     expect((await ui.find({ type: 'Button', key: 'mod-agent-radar' }))?.props.label).toBe('● agent-radar')
     await ui.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Where the dock looks when no folder is named
+
+const MODULE = '{ "modules": ["./register.tsx"] }'
+
+/**
+ * A Claude folder as installs from a marketplace leave it: the registry, the marketplace as fetched from its repository,
+ * and each installed plugin's copy in the cache. Four mods and one plugin of skills alone are installed, and the
+ * marketplace holds a fifth mod that is not. There is no dev-mods folder.
+ */
+function installed(claude: string, sep = '/'): Pick<World, 'files' | 'roots'> {
+  const join = (...parts: string[]): string => parts.join(sep)
+  const files: Record<string, string> = {}
+  const plugin = (dir: string, name: string, version: string, isMod = true): void => {
+    files[join(dir, '.claude-plugin', 'plugin.json')] = manifest(name, version, `${name} from the marketplace.`)
+    if (isMod) files[join(dir, 'hooks', 'hooks.json')] = MODULE
+    else files[join(dir, 'skills', name, 'SKILL.md')] = '# a skill'
+  }
+  const records: Record<string, unknown> = {}
+  const install = (name: string, version: string, isMod = true): void => {
+    const installPath = join(claude, 'plugins', 'cache', 'claude-code-mods', name, version)
+    plugin(installPath, name, version, isMod)
+    records[`${name}@claude-code-mods`] = [{ scope: 'user', installPath, version }]
+  }
+  install('agent-radar', '0.4.0')
+  install('clawd', '0.1.0')
+  install('gauntlet', '0.4.1', false)
+  install('mod-dock', '0.5.0')
+  install('usage-meter', '0.2.0')
+  const fetched = join(claude, 'plugins', 'marketplaces', 'claude-code-mods')
+  plugin(join(fetched, 'session-pulse'), 'session-pulse', '0.3.0')
+  files[join(claude, 'plugins', 'installed_plugins.json')] = JSON.stringify({ version: 2, plugins: records })
+  files[join(claude, 'plugins', 'known_marketplaces.json')] = JSON.stringify({
+    'claude-code-mods': { source: { source: 'github', repo: 'pk-cr/claude-code-mods' }, installLocation: fetched },
+  })
+
+  return { files, roots: [] }
+}
+
+/**
+ * The session those installs give: every plugin is loaded but usage-meter, which was installed after the session
+ * started. clawd owns no slash command, so only the engine's plugin list shows it.
+ */
+const SESSION: Pick<World, 'commands' | 'plugins'> = {
+  commands: [command('radar', 'agent-radar'), command('gauntlet:gauntlet', 'gauntlet')],
+  plugins: [
+    { name: 'mod-dock', scope: 'user', state: 'enabled' },
+    { name: 'agent-radar', scope: 'user', state: 'enabled' },
+    { name: 'clawd', scope: 'user', state: 'enabled' },
+    { name: 'gauntlet', scope: 'user', state: 'enabled' },
+    { name: 'cc-plugin-verbs', scope: 'builtin', state: 'enabled' },
+  ],
+}
+
+const HOME = '/Users/pat'
+
+/** The lines the pane draws in yellow: what the scan says went wrong. */
+async function problems(pane: { findAll: (query: { type: string }) => Promise<{ props: Record<string, unknown>; text: string }[]> }): Promise<string[]> {
+  return (await pane.findAll({ type: 'Text' })).filter(one => one.props.color === 'yellow').map(one => one.text)
+}
+
+// No test here names a mods folder: each gets the manifest's defaults, and says where the home folder is through the environment.
+describe('the dock with no folder named', () => {
+  test('a marketplace install with no dev-mods folder lists the installed mods with their versions and marks the loaded ones', async ($, on) => {
+    const world = engine(on, { ...installed(`${HOME}/.claude`), ...SESSION, env: { HOME } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^4 mods · 3 active · 1 not loaded$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^installed plugins: \/Users\/pat\/\.claude\/plugins$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}● agent-radar$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^v0\.4\.0$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^\/Users\/pat\/\.claude\/plugins\/cache\/claude-code-mods\/agent-radar\/0\.4\.0$/ })).toBeDefined()
+    // clawd owns no slash command: the engine's plugin list says it is loaded
+    expect(await pane.find({ type: 'Text', text: /^ {2}● clawd$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}● mod-dock$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^v0\.5\.0$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}○ usage-meter$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^Installed, but not loaded in this session\. \/reload-plugins loads it\.$/ })).toBeDefined()
+    // a plugin with no hooks module is not a mod, and the marketplace's other mods are /plugin's to show
+    expect(await pane.find({ type: 'Text', text: /gauntlet/ })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: /session-pulse/ })).toBeUndefined()
+    // a dev-mods folder that is not there is normal: nothing is reported, and nothing is looked for under the old default
+    expect(await problems(pane)).toEqual([])
+    expect(world.lists.filter(path => path.includes('hot-reload-on'))).toEqual([])
+    await pane.select({ key: 'mods', value: 'usage-meter' })
+    expect(world.toasts).toEqual(['usage-meter is installed but not loaded in this session. Run /reload-plugins.'])
+    expect(world.writes).toEqual([])
+    await pane.unmount()
+  })
+
+  test('the band and the footer button show for a marketplace install', async ($, on) => {
+    const world = engine(on, { ...installed(`${HOME}/.claude`), ...SESSION, env: { HOME } })
+    await start($, world)
+    const band = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    const select = await band.find({ type: 'Select', key: 'mods' })
+    expect((select?.props.options as { value: string; label: string }[]).map(option => option.label)).toEqual([
+      'pick a mod…',
+      '● agent-radar (pick to open)',
+      '● clawd (pick for details)',
+      '● mod-dock (pick to open)',
+      '○ usage-meter (installed, not loaded here)',
+    ])
+    await band.unmount()
+    const footer = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'SessionMode', props: FOOTER })
+    expect((await footer.find({ type: 'Button', key: 'dock-footer' }))?.props.label).toBe('Mods 3/4')
+    await footer.unmount()
+  })
+
+  test('where the host serves no plugin list, the slash commands alone say what is loaded', async ($, on) => {
+    const world = engine(on, { ...installed(`${HOME}/.claude`), ...SESSION, plugins: undefined, env: { HOME } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^4 mods · 2 active · 2 not loaded$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}● agent-radar$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}○ clawd$/ })).toBeDefined()
+    await pane.unmount()
+  })
+
+  test('a dev-mods folder under the home folder is listed without being named', async ($, on) => {
+    const world = engine(on, { ...fixture('/home/dev/.claude/dev-mods'), env: { HOME: '/home/dev' } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^5 mods · 3 active · 2 not loaded$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^mods folder: \/home\/dev\/\.claude\/dev-mods$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^\/home\/dev\/\.claude\/dev-mods\/s1\/agent-radar \(2 copies\)$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /hot-reload-on/ })).toBeUndefined()
+    expect(await problems(pane)).toEqual([])
+    await pane.unmount()
+  })
+
+  test('a home outside /Users and /home is found: /root holds the registry and a dev-mods folder', async ($, on) => {
+    const dev = fixture('/root/.claude/dev-mods')
+    const world = engine(on, { files: { ...installed('/root/.claude').files, ...dev.files }, roots: dev.roots, ...SESSION, env: { HOME: '/root' } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^6 mods · 3 active · 3 not loaded$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^installed plugins: \/root\/\.claude\/plugins · mods folder: \/root\/\.claude\/dev-mods$/ })).toBeDefined()
+    // the installed copy is the one shown, over the two copies in session folders
+    expect(await pane.find({ type: 'Text', text: /^\/root\/\.claude\/plugins\/cache\/claude-code-mods\/agent-radar\/0\.4\.0 \(3 copies\)$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^\/root\/\.claude\/dev-mods\/s2\/notes$/ })).toBeDefined()
+    expect(await problems(pane)).toEqual([])
+    await pane.unmount()
+  })
+
+  test('a Windows home is found from USERPROFILE, and its paths keep their backslashes', async ($, on) => {
+    const claude = 'C:\\Users\\pat\\.claude'
+    const world = engine(on, { ...installed(claude, '\\'), ...SESSION, env: { USERPROFILE: 'C:\\Users\\pat' } })
+    world.files[`${claude}\\dev-mods\\s1\\notes\\.claude-plugin\\plugin.json`] = manifest('notes', '0.4.2', 'Keeps notes.')
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^5 mods · 3 active · 2 not loaded$/ })).toBeDefined()
+    expect((await pane.find({ type: 'Text', text: 'installed plugins:' }))?.text).toBe(`installed plugins: ${claude}\\plugins · mods folder: ${claude}\\dev-mods`)
+    expect(await pane.find({ type: 'Text', text: `${claude}\\plugins\\cache\\claude-code-mods\\agent-radar\\0.4.0` })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: `${claude}\\dev-mods\\s1\\notes` })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^ {2}● clawd$/ })).toBeDefined()
+    expect(await problems(pane)).toEqual([])
+    await pane.unmount()
+  })
+
+  test('CLAUDE_CONFIG_DIR names the Claude folder when it is set', async ($, on) => {
+    const world = engine(on, { ...installed('/srv/claude'), ...SESSION, env: { HOME, CLAUDE_CONFIG_DIR: '/srv/claude' } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^4 mods · 3 active · 1 not loaded$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^installed plugins: \/srv\/claude\/plugins$/ })).toBeDefined()
+    expect(await problems(pane)).toEqual([])
+    await pane.unmount()
+  })
+
+  test('with nothing installed and no dev-mods folder, nothing is listed and nothing is reported', async ($, on) => {
+    const world = engine(on, { files: {}, roots: [], commands: [], env: { HOME } })
+    await start($, world)
+    const band = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'AbovePrompt', props: BAND })
+    expect(await band.find({ type: 'Select', key: 'mods' })).toBeUndefined()
+    await band.unmount()
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^1 mod · 1 active$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /^No installed plugins and no dev-mods folder were found\.$/ })).toBeDefined()
+    expect(await problems(pane)).toEqual([])
+    await pane.unmount()
+  })
+
+  test('a dev-mods folder that is there and cannot be listed is said so', async ($, on) => {
+    const world = engine(on, { ...fixture(`${HOME}/.claude/dev-mods`), isListFailing: true, env: { HOME } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await problems(pane)).toEqual(['Could not list /Users/pat/.claude/dev-mods.'])
+    await pane.unmount()
+  })
+
+  test('a mods folder stored as the old default, hot-reload-on, counts as not named', { options: { modsDir: 'hot-reload-on' } }, async ($, on) => {
+    const world = engine(on, { ...installed(`${HOME}/.claude`), ...SESSION, env: { HOME } })
+    await start($, world)
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^4 mods · 3 active · 1 not loaded$/ })).toBeDefined()
+    expect(await problems(pane)).toEqual([])
+    expect(world.lists.filter(path => path.includes('hot-reload-on'))).toEqual([])
+    await pane.unmount()
+  })
+
+  test('beside the dock only a folder with a hooks module is a mod, and it is said to be not installed', async ($, on) => {
+    const world = engine(on, { ...installed(`${HOME}/.claude`), ...SESSION, env: { HOME } })
+    await start($, world)
+    // The dock lists the folder it sits in, wherever this repository is checked out: the one listed folder outside the Claude folder.
+    const beside = world.lists.find(path => !path.startsWith(`${HOME}/.claude`))
+    // In a session's dev-mods folder or in the plugin cache the dock has no neighbours to scan, so there is nothing to check.
+    if (beside === undefined) return
+    const sep = beside.includes('\\') ? '\\' : '/'
+    const at = (...parts: string[]): string => [beside, ...parts].join(sep)
+    world.files[at('side-mod', '.claude-plugin', 'plugin.json')] = manifest('side-mod', '0.1.0')
+    world.files[at('side-mod', 'hooks', 'hooks.json')] = MODULE
+    world.files[at('skills-only', '.claude-plugin', 'plugin.json')] = manifest('skills-only', '1.0.0')
+    world.files[at('skills-only', 'skills', 'one', 'SKILL.md')] = '# a skill'
+    world.files[at('art', 'readme.txt')] = 'not a plugin'
+    expect((await $.command.run(dockArgs('refresh'))).text).toBe('Mod dock refreshed: 5 mods · 3 active · 2 not loaded.')
+    const pane = await $.ui.mount({ plugin: 'mod-dock', surface: 'terminal', component: 'Pane', requestId: 'dock', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /^ {2}○ side-mod$/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /skills-only/ })).toBeUndefined()
+    expect(await pane.find({ type: 'Text', text: /^In the folder the dock is in, but not installed/ })).toBeDefined()
+    expect(await pane.find({ type: 'Text', text: /dev-mods folder|sync\.sh/ })).toBeUndefined()
+    await pane.select({ key: 'mods', value: 'side-mod' })
+    expect(world.toasts).toEqual([
+      `side-mod is not installed: it is only in ${at('side-mod')}. To load it for one session, start Claude Code with --plugin-dir and that folder.`,
+    ])
+    await pane.unmount()
+  })
+})
+
+describe('the rescan timer', () => {
+  test('a second session start does not leave two rescans running', OPTIONS, async ($, on) => {
+    const world = engine(on)
+    await start($, world)
+    await start($, world)
+    const scans = (): number => world.lists.filter(path => path === '/mods').length
+    const before = scans()
+    await world.clock.advance(RESCAN_MS)
+    expect(scans() - before).toBe(1)
+    await world.clock.advance(RESCAN_MS)
+    expect(scans() - before).toBe(2)
   })
 })
