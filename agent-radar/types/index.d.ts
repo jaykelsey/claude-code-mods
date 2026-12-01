@@ -30,18 +30,22 @@ export type RouteMode = 'off' | 'suggest' | 'auto'
 
 /**
  * How far a pick may go. `raise`: a hard task may get a stronger model and more effort
- * than the session runs on. `session`: never above the session's own model and effort.
+ * than the session runs on. `session`: never above the session's own effort, nor its model, with
+ * two things to know: the router's floor is Sonnet, so a session on Haiku still sends Sonnet; and
+ * a session on a model the router cannot place gets no model pick at all. A model the call names
+ * is never changed, under either.
  */
 export type RouteCeiling = 'raise' | 'session'
 
-/** The router's switches, set with `/radar mode ...`, `/radar ceiling ...` and `/radar learn ...`. */
+/**
+ * The router's switches, set with `/radar mode ...`, `/radar ceiling ...` and `/radar learn ...`.
+ * The mode and the ceiling are kept on disk, like the view switches; `learn` is this session's.
+ */
 export type RouterSettings = {
   mode: RouteMode
   ceiling: RouteCeiling
   /** Whether lessons from past runs adjust the picks. Absent means on. */
   learn?: boolean
-  /** The share of routed runs to aim for on the light model (0 to 1), by trying it more often. Absent: no target. */
-  target?: number
 }
 
 /** The effort levels the router picks from. It never picks `max`. */
@@ -141,8 +145,11 @@ export type Outcome = {
 }
 
 /** One subagent card of the pane. */
-/** One tool call on a card's trail: the tool's short name and the argument it shows. */
-export type TrailStep = { tool: string; detail: string }
+/**
+ * One tool call on a card's trail: the tool's short name and the argument it shows. `isSaid`: a Bash
+ * call's `detail` is its own description, not its command line; only then does it leave the session.
+ */
+export type TrailStep = { tool: string; detail: string; isSaid?: true }
 
 export type AgentRow = {
   id: string
@@ -170,6 +177,8 @@ export type AgentRow = {
   /** Its last tool call: the tool and the short argument a card shows ("Grep" and "MAX_OFFICES"). */
   tool?: string
   detail?: string
+  /** Its last call is a Bash call and `detail` is that call's own description, not its command line. */
+  isSaid?: boolean
   /** Files it edited, as named; the conflict check compares them lowercased. */
   files?: string[]
   /** Files it read, as named: the card counts them. */
@@ -202,9 +211,10 @@ export type MainState = {
   model: string
   effort?: string
   phase: 'idle' | 'thinking' | 'writing' | 'tool'
-  /** Its last tool call, as a card shows it. */
+  /** Its last tool call, as a card shows it; `isSaid` as on a subagent's row. */
   tool?: string
   detail?: string
+  isSaid?: boolean
   /** Tokens in its last request, and the session's context window. */
   context?: number
   window?: number
@@ -233,7 +243,11 @@ export type ViewPrefs = {
   floors?: number
 }
 
-/** One tool call as another session shows it: the tool's name and its short argument (60 characters at most). */
+/**
+ * One tool call as another session shows it: the tool's name and, in 60 characters at most, a file's
+ * base name, a host, a skill or an MCP tool; for Bash the call's own description, else only the
+ * program's name; for Grep and a web search nothing. Never a command line, a pattern or a query.
+ */
 export type LiveCall = { tool: string; detail?: string }
 
 /** The Lead as another session sees it: where its loop is, its model and effort, its current call. */
@@ -251,9 +265,10 @@ export type LiveLead = {
 
 /**
  * One subagent as another session sees it: what its desk and its card show. Labels, role, status,
- * model, effort, times, tokens, the Agent call's short description, and since 0.9 its calls (the
- * tool and a short argument), the base names of the files it edited, and counts. Never a prompt,
- * thinking text or answer: an ended agent's `doing` is only "finished", "failed" or "interrupted".
+ * model, effort, times, tokens, the Agent call's short description, and since 0.9 its calls (see
+ * `LiveCall`), the base names of the files it edited, and counts. Never a prompt, thinking text,
+ * answer or command line: `doing` is the radar's own word for its activity ("reading", "thinking"),
+ * and an ended agent's is only "finished", "failed" or "interrupted".
  */
 export type LiveAgent = {
   label: string
@@ -300,7 +315,8 @@ export type PeerSpend = { lookup?: number; routine?: number; careful?: number; h
 
 /**
  * What one session publishes for the others, in `~/.claude/agent-radar/live/<session id>.json`:
- * rewritten every 2 s while busy and every 15 s while idle, emptied when the session ends.
+ * rewritten every 2 s while busy and every 5 s while idle, and deleted when the session ends. A
+ * file a crash left behind is deleted by any session that lists the folder, once it is a day old.
  */
 export type LiveFile = {
   v: 1
@@ -322,7 +338,7 @@ export type LiveFile = {
    * change, any change to what it publishes. A heartbeat with no change leaves it alone.
    */
   active?: number
-  /** Since 0.9.1: the session ended. Its file keeps only its label and `active`, for a resume. */
+  /** 0.9.1 to 1.7: the session ended, and its file kept only its label and `active`. Since 1.8 the file is deleted instead; readers still skip one that says this. */
   closed?: boolean
 }
 

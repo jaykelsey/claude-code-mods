@@ -1400,17 +1400,18 @@ export function rivalsOf(rows: readonly AgentRow[], selfId: string, key: string)
 /** A tool's short name on a card: every MCP tool is `MCP`. */
 const toolName = (tool: string): string => (tool.startsWith('mcp__') ? 'MCP' : tool)
 
-/** A row's trail and tool counts with one more call. */
+/** A row's trail and tool counts with one more call; `isSaid` marks a Bash call's own description (`isSaidCall`). */
 export function noteCall(
   row: Pick<AgentRow, 'trail' | 'toolCounts'>,
   tool: string,
   detail: string,
+  isSaid = false,
 ): Required<Pick<AgentRow, 'trail' | 'toolCounts'>> {
   const name = toolName(tool)
   const counts = row.toolCounts ?? {}
   const key = counts[name] !== undefined || Object.keys(counts).length < MAX_TOOL_KINDS ? name : 'other'
   return {
-    trail: [...(row.trail ?? []), { tool: name, detail }].slice(-TRAIL_KEPT),
+    trail: [...(row.trail ?? []), { tool: name, detail, ...(isSaid ? { isSaid: true as const } : {}) }].slice(-TRAIL_KEPT),
     toolCounts: { ...counts, [key]: (counts[key] ?? 0) + 1 },
   }
 }
@@ -1884,8 +1885,20 @@ function endWord(status: AgentStatus): string {
   return status === 'failed' ? 'failed' : status === 'killed' ? 'interrupted' : 'finished'
 }
 
-const liveCall = (tool: string, detail: string | undefined): LiveCall =>
-  defined({ tool: cleanText(tool, LIVE_ID), detail: optionalText(detail, LIVE_DETAIL) }) as LiveCall
+/**
+ * What of a call's short argument goes into the file, and so to disk and to the other sessions: the
+ * one place that decides. A file's base name, a host, a skill, an MCP tool: as the card has it. Of a
+ * Bash call its own description when it gave one (`isSaid`), else the program's name alone: a command
+ * line can hold a token or a password. Of a Grep or a web search nothing: a pattern or a query can be
+ * anything the person holds.
+ */
+export function liveDetail(tool: string, detail: string | undefined, isSaid?: boolean): string {
+  if (detail === undefined || tool === 'Grep' || tool === 'WebSearch') return ''
+  return tool === 'Bash' && isSaid !== true ? programOf(detail) : detail
+}
+
+const liveCall = (tool: string, detail: string | undefined, isSaid?: boolean): LiveCall =>
+  defined({ tool: cleanText(tool, LIVE_ID), detail: optionalText(liveDetail(tool, detail, isSaid), LIVE_DETAIL) }) as LiveCall
 
 const liveRoute = (route: Route): Route =>
   defined({
@@ -1901,9 +1914,11 @@ const liveRoute = (route: Route): Route =>
 /**
  * What this session publishes: the Lead, its live subagents and its newest `LIVE_FINISHED` finished
  * ones, as its office and cards show them. Labels, status, model, effort, times, tokens, the Agent call's
- * short description, and each agent's calls (the tool and a short argument), the base names of
- * the files it edited, and counts. Never a prompt, thinking text or answer: an ended agent's
- * `doing` is one word.
+ * short description, and each agent's calls (the tool and what `liveDetail` lets through), the base
+ * names of the files it edited, and counts. Never a prompt, thinking text, answer, command line,
+ * search pattern or query: `doing` is the radar's own word for what the agent does, never the row's
+ * (which holds a command while a call runs, and the answer from the agent's end on, whatever a later
+ * list calls its status).
  */
 export function liveFileOf(input: LiveInput): LiveFile {
   const [, ...entries] = teamOf(input.rows, input.lead, input.now)
@@ -1937,8 +1952,8 @@ export function liveFileOf(input: LiveInput): LiveFile {
         name: optionalText(row.name, LIVE_TEXT),
         status: row.status,
         phase: row.phase,
-        doing: isOver ? endWord(row.status) : cleanText(row.doing, LIVE_DETAIL),
-        call: isBrief || row.tool === undefined ? undefined : liveCall(row.tool, row.detail),
+        doing: isOver ? endWord(row.status) : ACTIVITY_WORDS[member.activity],
+        call: isBrief || row.tool === undefined ? undefined : liveCall(row.tool, row.detail, row.isSaid),
         tools: row.tools,
         errors: row.errors,
         steps: row.steps,
@@ -1947,7 +1962,7 @@ export function liveFileOf(input: LiveInput): LiveFile {
         seat: member.seat,
         files: isBrief || (row.files ?? []).length === 0 ? undefined : (row.files ?? []).slice(-LIVE_FILES).map(file => cleanText(base(file), LIVE_DETAIL)),
         reads: (row.reads ?? []).length === 0 ? undefined : row.reads?.length,
-        trail: isBrief ? undefined : row.trail?.map(step => ({ tool: cleanText(step.tool, LIVE_TEXT), detail: cleanText(step.detail, LIVE_DETAIL) })),
+        trail: isBrief ? undefined : row.trail?.map(step => ({ tool: cleanText(step.tool, LIVE_TEXT), detail: cleanText(liveDetail(step.tool, step.detail, step.isSaid), LIVE_DETAIL) })),
         toolCounts: isBrief ? undefined : row.toolCounts,
         needs: row.needs === undefined || isOver ? undefined : { tool: cleanText(row.needs.tool, LIVE_TEXT), since: row.needs.since },
         parentId: optionalText(row.parentId, LIVE_ID),
@@ -1971,7 +1986,7 @@ export function liveFileOf(input: LiveInput): LiveFile {
       model: optionalText(lead.model, LIVE_TEXT),
       effort: optionalText(lead.effort, LIVE_TEXT),
       tool: lead.phase === 'tool' && lead.tool !== undefined ? optionalText(toolName(lead.tool), LIVE_TEXT) : undefined,
-      call: lead.phase === 'tool' && lead.tool !== undefined ? liveCall(lead.tool, lead.detail) : undefined,
+      call: lead.phase === 'tool' && lead.tool !== undefined ? liveCall(lead.tool, lead.detail, lead.isSaid) : undefined,
       context: lead.context,
       window: lead.window,
     }) as LiveLead,
@@ -2011,22 +2026,6 @@ function withinReadLimit(file: LiveFile): LiveFile {
 export function livePrint(file: LiveFile): string {
   const { beat: _beat, every: _every, active: _active, ...said } = file
   return JSON.stringify(said)
-}
-
-/** What an ended session leaves for its resume: its label and when it last did anything. Readers skip it. */
-export function closedFileOf(input: Pick<LiveInput, 'id' | 'now' | 'project' | 'label' | 'active'>): LiveFile {
-  return defined({
-    v: 1 as const,
-    id: input.id,
-    beat: input.now,
-    every: IDLE_BEAT_MS,
-    project: input.project,
-    label: input.label === undefined || input.label === '' ? undefined : input.label,
-    lead: { phase: 'idle' as const },
-    agents: [],
-    active: input.active !== undefined && input.active > 0 ? input.active : undefined,
-    closed: true,
-  }) as LiveFile
 }
 
 /** A whole number from 0 to `max`, or undefined. */
@@ -2149,8 +2148,10 @@ function parseLiveAgent(item: unknown): LiveAgent | undefined {
 /**
  * Reads another session's file; undefined for anything malformed. Every string is cleaned and
  * clipped and every word checked against the radar's own lists: any process can write the folder.
+ * With `now`, a heartbeat ahead of it (past `BEAT_SKEW_MS`) counts as written now: a file cannot
+ * say it is alive tomorrow, and hold a floor until then.
  */
-export function parseLiveFile(text: string): LiveFile | undefined {
+export function parseLiveFile(text: string, now?: number): LiveFile | undefined {
   let value: unknown
   try {
     value = JSON.parse(text)
@@ -2160,7 +2161,8 @@ export function parseLiveFile(text: string): LiveFile | undefined {
   const file = asObject(value)
   if (file === undefined) return undefined
   const id = typeof file.id === 'string' ? file.id : ''
-  const beat = finite(file.beat)
+  const written = finite(file.beat)
+  const beat = written === undefined || now === undefined ? written : Math.min(written, now + BEAT_SKEW_MS)
   const every = finite(file.every)
   const lead = asObject(file.lead)
   if (file.v !== 1 || liveFileName(id) === undefined || beat === undefined || lead === undefined) return undefined
@@ -2203,6 +2205,21 @@ export function isPeerEntry(entry: FsEntry, own: string | undefined, now: number
     entry.size > 0 &&
     entry.size <= LIVE_MAX_BYTES &&
     now - entry.mtimeMs <= LIVE_MAX_AGE_MS
+  )
+}
+
+/**
+ * A listing entry to delete: a session's file by its name, never a link, never this session's own,
+ * not written for a day. Its session crashed, or ended before files were deleted at the end.
+ */
+export function isStaleEntry(entry: FsEntry, own: string | undefined, now: number): boolean {
+  return (
+    entry.kind === 'file' &&
+    !entry.isLink &&
+    entry.name !== own &&
+    entry.name.endsWith('.json') &&
+    liveFileName(entry.name.slice(0, -'.json'.length)) === entry.name &&
+    now - entry.mtimeMs > LIVE_MAX_AGE_MS
   )
 }
 
@@ -2698,6 +2715,28 @@ async function changeView($: EngineInterface, change: Partial<ViewPrefs>): Promi
   return now
 }
 
+/** The router's mode and ceiling from disk, kept across sessions like the view switches. */
+async function loadRouter($: EngineInterface): Promise<void> {
+  try {
+    const saved = asRouter(await $.store.get(ROUTER_KEY))
+    if (saved !== undefined) await commitPrefs($, current => withPrefs(current, saved))
+  } catch {
+    // The defaults stand.
+  }
+}
+
+/** A router change: in this session's state, then its mode and ceiling on disk for the next sessions. */
+async function changeRouter($: EngineInterface, change: Partial<RouterSettings>): Promise<RouterSettings> {
+  await commitPrefs($, current => withPrefs(current, change))
+  const now = await read($, prefs)
+  try {
+    await $.store.set(ROUTER_KEY, { mode: now.mode, ceiling: now.ceiling })
+  } catch {
+    // It holds for this session anyway.
+  }
+  return now
+}
+
 /**
  * One terminal frame of the office, painted over the mounted Raster. False when it could not be
  * (the pane closed, the width changed): the next drawing mounts it again.
@@ -3045,8 +3084,12 @@ export type LiveMemory = {
   /** The label changed: write at the next tick, whatever the beat. */
   isDirty: boolean
   isSyncing: boolean
-  /** Ended sessions (a /clear ends one and goes on under a new id): their files say so, and stay that way. */
+  /** Ended sessions (a /clear ends one and goes on under a new id): their files are deleted, and no beat in flight writes one again. */
   closed: Set<string>
+  /** The session that ended last, until the process is seen under another id: its own id again after that is a resume. */
+  endedId?: string
+  /** The stale files this session tried to delete: each once, whether or not it went. */
+  swept: Set<string>
   /**
    * The other sessions' files by name, with the listing's size and time they were read at, what
    * the file said (its print) and the heartbeat at which that last changed.
@@ -3072,6 +3115,7 @@ export function newLiveMemory(): LiveMemory {
     isDirty: false,
     isSyncing: false,
     closed: new Set(),
+    swept: new Set(),
     cache: new Map(),
     writes: Promise.resolve(),
     activeAt: 0,
@@ -3091,13 +3135,13 @@ async function liveDir($: EngineInterface, memory: LiveMemory): Promise<string |
 }
 
 /** Writes this session's own file, after any write before it. It is the one file the radar writes. */
-function writeOwn($: EngineInterface, memory: LiveMemory, dir: string, id: string, text: string, isClosing = false): Promise<void> {
+function writeOwn($: EngineInterface, memory: LiveMemory, dir: string, id: string, text: string): Promise<void> {
   const name = liveFileName(id)
   if (name === undefined) return memory.writes
   memory.writes = memory.writes
     .then(async () => {
-      // An ended session's file stays closed: only the end's own write lands.
-      if (!isClosing && memory.closed.has(id)) return
+      // An ended session's file stays deleted: a beat that was in flight at its end writes nothing.
+      if (memory.closed.has(id)) return
       await $.fs.write(`${dir}/${name}`, text)
     })
     .catch(() => undefined)
@@ -3115,10 +3159,15 @@ async function publishLive($: EngineInterface, memory: LiveMemory, now: number):
   const every = busy ? BUSY_BEAT_MS : IDLE_BEAT_MS
   if (!memory.isDirty && busy === memory.lastBusy && now - memory.lastBeatAt < every) return
   const id = await $.session.id()
-  if (liveFileName(id) === undefined || memory.closed.has(id)) return
-  // The session went on under a new id with no end seen: its file under the old id is emptied too.
+  // The session that just ended stays silent while the process still answers to its id.
+  if (liveFileName(id) === undefined || id === memory.endedId) return
+  // The process is under another id now. An ended session that is the current one again was resumed
+  // here (a /clear, then a /resume back to it): it publishes again.
+  memory.endedId = undefined
+  memory.closed.delete(id)
+  // The session went on under a new id with no end seen: its file under the old id is deleted too.
   const previous = memory.selfId
-  if (previous !== undefined && previous !== id && !memory.closed.has(previous)) await closeFile($, memory, dir, previous, now)
+  if (previous !== undefined && previous !== id && !memory.closed.has(previous)) await closeFile($, memory, dir, previous)
   const project = projectName(await $.session.root())
   await commitSelf($, current => (current.project === project ? current : { ...current, project }))
   const info = await read($, selfInfo)
@@ -3153,12 +3202,18 @@ async function readPeers($: EngineInterface, memory: LiveMemory, now: number): P
   }
   const seen = new Set<string>()
   for (const entry of entries) {
+    if (isStaleEntry(entry, own, now) && !memory.swept.has(entry.name)) {
+      // A crashed session's last file, or an old one: deleted, by the first session to see it. One that
+      // is gone already, or back in use this instant (its session writes it again at its next beat), is no loss.
+      memory.swept.add(entry.name)
+      await guard(() => $.fs.remove(`${dir}/${entry.name}`))
+    }
     if (!isPeerEntry(entry, own, now)) continue
     seen.add(entry.name)
     const known = memory.cache.get(entry.name)
     if (known !== undefined && known.size === entry.size && known.mtimeMs === entry.mtimeMs) continue
     try {
-      const file = parseLiveFile(await $.fs.read(`${dir}/${entry.name}`))
+      const file = parseLiveFile(await $.fs.read(`${dir}/${entry.name}`), now)
       // A file caught mid-write reads as broken: it keeps what it said before, until it changes again.
       const isOwnName = file !== undefined && liveFileName(file.id) === entry.name
       const print = isOwnName ? livePrint(file) : known?.print
@@ -3205,9 +3260,10 @@ export function peerShape(list: readonly PeerSession[]): string {
 /**
  * The live timer, each second: publish this session when due, read the others every 2 s, and work
  * out what to show. Anything that moves with time (elapsed times, a session going quiet) reaches
- * the drawings through the atoms written here, so the last drawing is never stale.
+ * the drawings through the atoms written here, so the last drawing is never stale. It never rejects:
+ * its timer calls it unawaited.
  */
-async function syncLive($: EngineInterface, memory: LiveMemory): Promise<void> {
+export async function syncLive($: EngineInterface, memory: LiveMemory): Promise<void> {
   if (memory.isSyncing) return
   memory.isSyncing = true
   try {
@@ -3220,20 +3276,23 @@ async function syncLive($: EngineInterface, memory: LiveMemory): Promise<void> {
       await guard(() => readPeers($, memory, now))
     }
     await guard(() => showPeers($, memory, now))
+  } catch {
+    // The next tick tries again.
   } finally {
     memory.isSyncing = false
   }
 }
 
 /**
- * Marks a session's own file closed (a mod cannot delete it): readers skip it. It keeps only the
- * label and the last activity, so a resume carries them over.
+ * Deletes a session's own file, after any write before it: the others stop showing it at once, and
+ * nothing of it stays on disk. A file never written (an end before the first beat) is not there to delete.
  */
-async function closeFile($: EngineInterface, memory: LiveMemory, dir: string, id: string, now: number): Promise<void> {
+async function closeFile($: EngineInterface, memory: LiveMemory, dir: string, id: string): Promise<void> {
   memory.closed.add(id)
-  const info = await read($, selfInfo)
-  const file = closedFileOf({ id, now, project: info.project ?? 'session', label: info.label, active: memory.activeAt })
-  await writeOwn($, memory, dir, id, JSON.stringify(file), true)
+  const name = liveFileName(id)
+  if (name === undefined) return
+  memory.writes = memory.writes.then(() => $.fs.remove(`${dir}/${name}`)).catch(() => undefined)
+  await memory.writes
 }
 
 /** The session ends. A /clear goes on under a new id: the next tick publishes that one at once. */
@@ -3241,15 +3300,19 @@ async function closeLive($: EngineInterface, memory: LiveMemory, id: string): Pr
   memory.selfId = undefined
   memory.lastBusy = undefined
   memory.lastBeatAt = 0
+  memory.endedId = id
   const dir = await liveDir($, memory)
   if (dir === undefined) {
     memory.closed.add(id)
     return
   }
-  await closeFile($, memory, dir, id, await $.clock.now())
+  await closeFile($, memory, dir, id)
 }
 
-/** At the start: the label back from this session's own file, so a resumed session keeps its name. */
+/**
+ * At the start: the label back from this session's own file, where one is still there (a crash, a
+ * reload, a file an older version closed), so that session keeps its name.
+ */
 async function startLive($: EngineInterface, memory: LiveMemory): Promise<void> {
   const dir = await liveDir($, memory)
   const id = await $.session.id()
@@ -3262,7 +3325,7 @@ async function startLive($: EngineInterface, memory: LiveMemory): Promise<void> 
   } catch {
     // A new session: no file yet.
   }
-  const previous = before === '' ? undefined : parseLiveFile(before)
+  const previous = before === '' ? undefined : parseLiveFile(before, await $.clock.now())
   // A resumed session keeps its last activity: a restart is not activity.
   if (previous?.active !== undefined && memory.activeAt === 0) memory.activeAt = previous.active
   const label = previous?.label
@@ -3300,6 +3363,8 @@ export const register: Register = on => {
   const marked = new Set<string>()
   // This session's file for the others, and what it last read of theirs.
   const liveMemory = newLiveMemory()
+  // The timers session.start set: a later start in this environment stops them before it sets its own.
+  const timers: Timer[] = []
 
   const adopt = (found: SkillMatcher[]): void => {
     isLoadingNames = false
@@ -3318,20 +3383,27 @@ export const register: Register = on => {
     // No turn runs at a start or a reload: a Lead still marked at work is left over from before.
     await guard(() => commitMain($, settledLead))
     await guard(() => {
+      for (const timer of timers.splice(0)) timer.cancel()
+    })
+    // Before any spawn: a router turned off in an earlier session stays off from the first one.
+    await guard(() => loadRouter($))
+    await guard(() => {
       liveMemory.ready = startLive($, liveMemory).catch(() => undefined)
       // The other sessions, and this one for them: a beat and a look, each second.
-      $.clock.every(1000, () => {
+      const live = $.clock.every(1000, () => {
         void syncLive($, liveMemory)
       })
+      timers.push(live)
     })
     await guard(() => {
       isLoadingNames = true
       void fetchMatchers($).then(adopt)
     })
     await guard(() => {
-      $.clock.every(1000, () => {
+      const ticks = $.clock.every(1000, () => {
         void tick($)
       })
+      timers.push(ticks)
     })
     await guard(() => {
       void loadOutcomes($)
@@ -3339,7 +3411,7 @@ export const register: Register = on => {
     })
     await guard(() => {
       // The terminal office moves between drawings: one frame each tick while anyone moves.
-      $.clock.every(FRAME_TICK_MS, () => {
+      const frames = $.clock.every(FRAME_TICK_MS, () => {
         const columns = officeColumns
         const floorWidth = floorColumns
         if (!isAnimating || isPainting || (columns === undefined && floorWidth === undefined)) return
@@ -3351,12 +3423,13 @@ export const register: Register = on => {
           if (!isOwnMoving && !isFloorMoving) isAnimating = false
         })
       })
+      timers.push(frames)
     })
 
     return next(e)
   })
 
-  // The other sessions stop showing this one: its file is emptied. A /clear goes on under a new id.
+  // The other sessions stop showing this one: its file is deleted. A /clear goes on under a new id.
   on('session.end', async ($, e, next) => {
     await guard(() => closeLive($, liveMemory, e.sessionId))
 
@@ -3398,7 +3471,7 @@ export const register: Register = on => {
       return { text: `Expanded ${what} in the Team pane.` }
     }
     if (asked.kind === 'set') {
-      await guard(() => commitPrefs($, current => withPrefs(current, asked.change)))
+      await guard(() => changeRouter($, asked.change))
       return { text: `Routing: ${routingWords(await read($, prefs))}.` }
     }
     if (asked.kind === 'status') {
@@ -3494,7 +3567,11 @@ export const register: Register = on => {
     const callEffort = callEfforts.get(e.tool_use_id)
     callEfforts.delete(e.tool_use_id)
     const { route, sent } = await planSpawn($, e, callEffort)
-    const started = await next(sent)
+    const started = await next(sent).catch(async (error: unknown) => {
+      // The spawn broke: its pick must not wait for another agent of the same type and description to claim it.
+      if (route !== undefined) await guard(() => commitBook($, book => dropPending(book, e.tool_use_id)))
+      throw error
+    })
     // Refused, or no agent to name: nothing started, so nothing to show.
     if (started.deny !== undefined || started.agentId === undefined) {
       if (route !== undefined) await guard(() => commitBook($, book => dropPending(book, e.tool_use_id)))
@@ -3645,13 +3722,14 @@ export const register: Register = on => {
       }
       const tool = e.tool
       const detail = callDetail(e)
+      const isSaid = isSaidCall(e)
       if (id === undefined) {
         // The gauntlet's closing step: only the time is kept, never the command. The first one after the newest
         // gauntlet agent started counts: a `winner` read again later does not bring the colosseum back.
         const closedAt = isGauntletClose(e) ? await $.clock.now() : undefined
         const newest = closedAt === undefined ? 0 : await newestGauntletStart($)
         await commitMain($, lead => {
-          const updated = lead.turnId === undefined ? lead : { ...lead, phase: 'tool' as const, tool, detail }
+          const updated = lead.turnId === undefined ? lead : { ...lead, phase: 'tool' as const, tool, detail, isSaid }
           const isFirst = lead.gauntletDoneAt === undefined || lead.gauntletDoneAt < newest
           return closedAt === undefined || !isFirst ? updated : { ...updated, gauntletDoneAt: closedAt }
         })
@@ -3671,8 +3749,9 @@ export const register: Register = on => {
                 doing,
                 tool,
                 detail,
+                isSaid: isSaid ? true : undefined,
                 tools: row.tools + 1,
-                ...noteCall(row, tool, detail),
+                ...noteCall(row, tool, detail, isSaid),
                 ...(read === undefined ? {} : { reads: noteFile(row.reads, read) }),
               },
         ),
@@ -3682,12 +3761,20 @@ export const register: Register = on => {
     })
 
     // The permission prompt, when there is one, waits inside `next`.
-    const ran = await next(e).finally(() => {
-      if (callId !== undefined) {
-        owners.delete(callId)
-        callEfforts.delete(callId)
-      }
-    })
+    const ran = await next(e)
+      .catch(async (error: unknown) => {
+        // The call broke: nothing waits for approval any more, and its mark must not stay.
+        if (callId !== undefined && marked.delete(callId) && id !== undefined) {
+          await guard(() => update($, agents, rows => patchRows(rows, id, { needs: undefined })))
+        }
+        throw error
+      })
+      .finally(() => {
+        if (callId !== undefined) {
+          owners.delete(callId)
+          callEfforts.delete(callId)
+        }
+      })
 
     const wasMarked = callId !== undefined && marked.delete(callId)
     await guard(async () => {
