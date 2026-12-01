@@ -1,11 +1,23 @@
 {
   "name": "clawd",
-  "version": "0.1.0",
-  "description": "Clawd, a pixel mascot at the right end of the band above the prompt: working (by tool), waiting on you, delegating, a party when a turn ends, then relaxing. Desktop and VS Code only. Reads no file and sends nothing out.",
+  "version": "0.2.0",
+  "description": "Clawd, a pixel mascot at the right end of the band above the prompt: working (by tool, under a backpack when the context is nearly full), waiting on you, delegating, a cheer or a facepalm after a test run, a flag after a commit, a party when a turn ends, then relaxing, then asleep. Desktop and VS Code only. Optional sounds, off by default. Reads token counts and plays only its own two sound files; reads no other file and sends nothing out.",
   "author": {
     "name": "pk-cr"
   },
   "types": "./types/index.d.ts",
+  "userConfig": {
+    "sounds": {
+      "type": "string",
+      "title": "Sounds",
+      "description": "off (default): silent. on: a short chime when a turn ends with an answer, and a two-note ping when Claude starts waiting on you. The two clips ship with the mod; nothing is fetched.",
+      "default": "off",
+      "options": [
+        "off",
+        "on"
+      ]
+    }
+  },
   "license": "MIT",
   "repository": "https://github.com/pk-cr/claude-code-mods"
 }
