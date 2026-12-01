@@ -317,7 +317,9 @@ export type PeerSpend = { lookup?: number; routine?: number; careful?: number; h
 /**
  * What one session publishes for the others, in `~/.claude/agent-radar/live/<session id>.json`:
  * rewritten every 2 s while busy and every 5 s while idle, and deleted when the session ends. A
- * file a crash left behind is deleted by any session that lists the folder, once it is a day old.
+ * session that carries a `/radar name` leaves a stub instead (`closed`: its id, its name and its
+ * folder's name, nothing else), so its next start reads the name back. A stub, or a file a crash
+ * left behind, is deleted by any session that lists the folder, once it is a day old.
  */
 export type LiveFile = {
   v: 1
@@ -339,7 +341,7 @@ export type LiveFile = {
    * change, any change to what it publishes. A heartbeat with no change leaves it alone.
    */
   active?: number
-  /** 0.9.1 to 1.7: the session ended, and its file kept only its label and `active`. Since 1.8 the file is deleted instead; readers still skip one that says this. */
+  /** The session ended: readers skip the file. 0.9.1 to 1.7 left one for every ended session, with its label and `active`; since 1.8 only a session with a `/radar name` leaves one, with the label alone. */
   closed?: boolean
 }
 

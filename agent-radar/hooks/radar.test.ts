@@ -36,6 +36,7 @@ import {
   wilsonLower,
   claimRoute,
   classifyTask,
+  closedFileOf,
   contextOf,
   countAgent,
   describeCall,
@@ -3865,16 +3866,14 @@ describe('other sessions, live', () => {
     expect(parseLiveFile(world.disk.get(`${LIVE}/s5.json`)?.text ?? '')?.id).toBe('s5')
   })
 
-  test('the end deletes this session file; no beat writes it again; after a /clear the new id beats, and its own end deletes that one', async ($, on) => {
+  test('the end of a session with no name deletes its file; no beat writes it again; after a /clear the new id beats, and its own end deletes that one', async ($, on) => {
     const world = engine(on)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await world.clock.settle()
     await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
     await world.clock.advance(2000)
     expect(ownFile(world)?.agents).toHaveLength(1)
-    await $.command.run(radarArgs('name Radar Work'))
-    await world.clock.advance(1000)
-    expect(ownFile(world)?.label).toBe('Radar Work')
+    expect(ownFile(world)?.label).toBeUndefined()
     await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
     expect(world.disk.has(OWN)).toBe(false)
     expect(world.fsCalls.at(-1)).toEqual({ op: 'remove', path: OWN })
@@ -3889,6 +3888,68 @@ describe('other sessions, live', () => {
     await world.clock.advance(5000)
     expect(world.disk.has(`${LIVE}/s9.json`)).toBe(false)
     expect([...world.disk.keys()].filter(path => path.startsWith(`${LIVE}/`))).toEqual([])
+  })
+
+  test('the end of a session with a /radar name leaves a stub in place of its file: the name and nothing of its work; no beat opens it again', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await run($.turn.step(stepOf()))
+    await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
+    await $.tool.call({ tool: 'Bash', command: 'make test', description: 'Run the tests', agentId: 'a1' } as never)
+    await $.command.run(radarArgs('name Radar Work'))
+    await world.clock.advance(2000)
+    expect(ownFile(world)).toMatchObject({ label: 'Radar Work', agents: [{ label: 'Explore' }] })
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
+    const stub = world.disk.get(OWN)?.text ?? ''
+    // Its id, its name and its folder's name, marked closed: no agent, no call, no model, no last activity.
+    expect(JSON.parse(stub)).toEqual({ v: 1, id: 's1', beat: world.clock.now(), every: 5000, project: 'agent-radar', label: 'Radar Work', lead: { phase: 'idle' }, agents: [], closed: true })
+    expect(stub).toBe(JSON.stringify(closedFileOf({ id: 's1', now: world.clock.now(), project: 'agent-radar', label: 'Radar Work' })))
+    expect(stub).not.toMatch(/Explore|Find the config loader|Run the tests|sonnet|active/)
+    expect(world.fsCalls.some(call => call.op === 'remove')).toBe(false)
+    // The process still answers to the ended id for a moment: the stub stays as it is.
+    await world.clock.advance(10_000)
+    expect(world.disk.get(OWN)?.text).toBe(stub)
+    // Another session skips it: a closed file is no session.
+    expect(peerSessionsOf([parseLiveFile(stub, world.clock.now()) as LiveFile], 's2', world.clock.now())).toEqual([])
+  })
+
+  test('the next start of a named session reads its name back from the stub, and publishes again under it', async ($, on) => {
+    const world = engine(on)
+    // What the session left at its end, an hour ago.
+    world.disk.set(OWN, { text: JSON.stringify(closedFileOf({ id: 's1', now: 0, project: 'agent-radar', label: 'Radar Work' })), mtimeMs: 0 })
+    await world.clock.advance(3_600_000)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await world.clock.advance(1000)
+    expect(ownFile(world)).toMatchObject({ id: 's1', label: 'Radar Work', beat: world.clock.now() })
+    expect(ownFile(world)?.closed).toBeUndefined()
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agents', props: PANE })
+    expect(await ui.find({ type: 'Text', text: /^shows as Radar Work$/ })).toBeDefined()
+    await ui.unmount()
+    // The name taken off again: the next end leaves nothing.
+    await $.command.run(radarArgs('name'))
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
+    expect(world.disk.has(OWN)).toBe(false)
+  })
+
+  test('a stub nobody came back to for a day is deleted by another session\'s look', async ($, on) => {
+    const world = engine(on)
+    await world.clock.advance(30 * 3_600_000)
+    const now = world.clock.now()
+    const stubOf = (id: string, label: string, at: number): { text: string; mtimeMs: number } => ({
+      text: JSON.stringify(closedFileOf({ id, now: at, project: 'elsewhere', label })),
+      mtimeMs: at,
+    })
+    world.disk.set(`${LIVE}/s7.json`, stubOf('s7', 'Old Name', now - 25 * 3_600_000))
+    world.disk.set(`${LIVE}/s8.json`, stubOf('s8', 'Newer Name', now - 23 * 3_600_000))
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await world.clock.advance(2000)
+    expect(world.disk.has(`${LIVE}/s7.json`)).toBe(false)
+    // Not a day old yet: it stays for its session to come back to, and shows as no session meanwhile.
+    expect(world.disk.has(`${LIVE}/s8.json`)).toBe(true)
+    expect((await $.command.run(radarArgs('sessions'))).text).not.toMatch(/Name/)
   })
 
   test('an end before the first beat has no file to delete, and breaks nothing', async ($, on) => {
@@ -4012,9 +4073,9 @@ describe('other sessions, live', () => {
       else if (call.op === 'write' || call.op === 'remove') expect(call.path).toBe(OWN)
       else expect(call.path.startsWith(`${LIVE}/`)).toBe(true)
     }
-    // The end deleted this session's file: nothing of it stays on disk.
-    expect(world.fsCalls.at(-1)).toEqual({ op: 'remove', path: OWN })
-    expect(world.disk.has(OWN)).toBe(false)
+    // The end left only the stub of a named session (`name Radar Work` above): nothing of its work stays on disk.
+    expect(world.fsCalls.some(call => call.op === 'remove')).toBe(false)
+    expect(JSON.parse(world.disk.get(OWN)?.text ?? '{}')).toEqual({ v: 1, id: 's1', beat: world.clock.now(), every: 5000, project: 'agent-radar', label: 'Radar Work', lead: { phase: 'idle' }, agents: [], closed: true })
   })
 
   test('the band shows the other sessions at work and their agents that wait on the person, with a Team button', async ($, on) => {

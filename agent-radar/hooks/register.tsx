@@ -2032,6 +2032,25 @@ export function livePrint(file: LiveFile): string {
   return JSON.stringify(said)
 }
 
+/**
+ * What an ended session that carries a `/radar name` leaves in place of its file: its id, its name and
+ * its folder's name, marked closed. No agent, no call, no activity. Readers skip it; its own next start
+ * reads the name back; the sweep deletes it once it is a day old.
+ */
+export function closedFileOf(input: Pick<LiveInput, 'id' | 'now' | 'project'> & { label: string }): LiveFile {
+  return {
+    v: 1,
+    id: input.id,
+    beat: input.now,
+    every: IDLE_BEAT_MS,
+    project: input.project,
+    label: input.label,
+    lead: { phase: 'idle' },
+    agents: [],
+    closed: true,
+  }
+}
+
 /** A whole number from 0 to `max`, or undefined. */
 const count = (value: unknown, max = 1e12): number | undefined => {
   const number = finite(value)
@@ -2214,7 +2233,7 @@ export function isPeerEntry(entry: FsEntry, own: string | undefined, now: number
 
 /**
  * A listing entry to delete: a session's file by its name, never a link, never this session's own,
- * not written for a day. Its session crashed, or ended before files were deleted at the end.
+ * not written for a day. Its session crashed, or ended and left a named stub nobody came back to.
  */
 export function isStaleEntry(entry: FsEntry, own: string | undefined, now: number): boolean {
   return (
@@ -3101,7 +3120,7 @@ export type LiveMemory = {
   /** The label changed: write at the next tick, whatever the beat. */
   isDirty: boolean
   isSyncing: boolean
-  /** Ended sessions (a /clear ends one and goes on under a new id): their files are deleted, and no beat in flight writes one again. */
+  /** Ended sessions (a /clear ends one and goes on under a new id): their files are deleted (or left as a named stub), and no beat in flight writes one again. */
   closed: Set<string>
   /** The session that ended last, until the process is seen under another id: its own id again after that is a resume. */
   endedId?: string
@@ -3157,7 +3176,7 @@ function writeOwn($: EngineInterface, memory: LiveMemory, dir: string, id: strin
   if (name === undefined) return memory.writes
   memory.writes = memory.writes
     .then(async () => {
-      // An ended session's file stays deleted: a beat that was in flight at its end writes nothing.
+      // An ended session's file stays as its end left it: a beat that was in flight then writes nothing.
       if (memory.closed.has(id)) return
       await $.fs.write(`${dir}/${name}`, text)
     })
@@ -3303,12 +3322,23 @@ export async function syncLive($: EngineInterface, memory: LiveMemory): Promise<
 /**
  * Deletes a session's own file, after any write before it: the others stop showing it at once, and
  * nothing of it stays on disk. A file never written (an end before the first beat) is not there to delete.
+ * A session that carries a `/radar name` leaves a stub instead (`closedFileOf`), so a resume keeps the name.
  */
 async function closeFile($: EngineInterface, memory: LiveMemory, dir: string, id: string): Promise<void> {
   memory.closed.add(id)
   const name = liveFileName(id)
   if (name === undefined) return
-  memory.writes = memory.writes.then(() => $.fs.remove(`${dir}/${name}`)).catch(() => undefined)
+  let stub: string | undefined
+  try {
+    const info = await read($, selfInfo)
+    const label = info.label ?? ''
+    if (label !== '') stub = JSON.stringify(closedFileOf({ id, now: await $.clock.now(), project: info.project ?? 'session', label }))
+  } catch {
+    // No name to keep that can be read: the file goes.
+  }
+  memory.writes = memory.writes
+    .then(() => (stub === undefined ? $.fs.remove(`${dir}/${name}`) : $.fs.write(`${dir}/${name}`, stub)))
+    .catch(() => undefined)
   await memory.writes
 }
 
@@ -3327,8 +3357,8 @@ async function closeLive($: EngineInterface, memory: LiveMemory, id: string): Pr
 }
 
 /**
- * At the start: the label back from this session's own file, where one is still there (a crash, a
- * reload, a file an older version closed), so that session keeps its name.
+ * At the start: the label back from this session's own file, where one is still there (the stub a
+ * named session left at its end, a crash, a reload), so a resumed session keeps its name.
  */
 async function startLive($: EngineInterface, memory: LiveMemory): Promise<void> {
   const dir = await liveDir($, memory)
@@ -3448,7 +3478,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The other sessions stop showing this one: its file is deleted. A /clear goes on under a new id.
+  // The other sessions stop showing this one: its file is deleted, or left as a named stub. A /clear goes on under a new id.
   on('session.end', async ($, e, next) => {
     await guard(() => closeLive($, liveMemory, e.sessionId))
 
