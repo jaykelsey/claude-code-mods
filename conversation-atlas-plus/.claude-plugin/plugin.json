@@ -1,6 +1,6 @@
 {
   "name": "conversation-atlas-plus",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A live map of your Claude Code session and your other sessions: your goal, what Claude is doing now, tasks, open questions, the conversation, activity and working files. Rebuilt from Conversation Atlas (MIT, by Neel).",
   "author": {
     "name": "Neel (original Conversation Atlas); rebuild by pk-cr"
@@ -11,7 +11,7 @@
     "summaries": {
       "type": "string",
       "title": "Summaries",
-      "description": "both (default): after each answer a short digest goes to Haiku, and /atlas sync asks Claude to re-read the session. each turn: only the Haiku digest. on demand: only /atlas sync. off: no model calls; the map uses engine events and what you set. Every call goes through this session's own Anthropic client.",
+      "description": "both (default): after each answer a short digest goes to Haiku, and /atlas sync asks Claude to re-read the session. each turn: only the Haiku digest. on demand: only /atlas sync. off: no summaries and no sync; the map uses engine events and what you set. Whatever you choose, Ask Claude and Background (or /atlas ask, /atlas bg) still send the one task you press them on to Claude. Every call goes through this session's own Anthropic client.",
       "default": "both",
       "options": [
         "both",
@@ -23,7 +23,7 @@
     "desktopSessions": {
       "type": "string",
       "title": "Desktop sessions in the list",
-      "description": "on (default): the Sessions list adds your other sessions from the Claude desktop app on this Mac (titles and state). off: only sessions Atlas mapped.",
+      "description": "on (default): the Sessions list adds your other sessions in this folder from the Claude desktop app on this computer (titles and state). Where the app is not there to ask, Atlas tries three times and then stops until the next session. off: only sessions Atlas mapped.",
       "default": "on",
       "options": [
         "on",

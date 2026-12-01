@@ -708,7 +708,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     await guard(() => ensureBound($))
     return result
-  })
+  }).catch(($, e, next) => next(e))
 
   on('session.load', async ($, e, next) => {
     const result = await next(e)
