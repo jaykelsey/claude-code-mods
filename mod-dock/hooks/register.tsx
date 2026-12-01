@@ -150,8 +150,9 @@ async function registryFound($: EngineInterface, dir: string): Promise<{ found: 
     }),
   )
   const folders = await Promise.all([...markets].map(([market, place]) => foundIn($, place, { market })))
+  const found = [...installed.filter((one): one is Found => one !== undefined), ...folders.flat()]
 
-  return { found: [...installed.filter((one): one is Found => one !== undefined), ...folders.flat()], hasRegistry: typeof registry === 'string' }
+  return { found, hasRegistry: typeof registry === 'string' }
 }
 
 /**

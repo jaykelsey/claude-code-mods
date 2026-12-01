@@ -19,7 +19,7 @@ const pickOptions = (rows: readonly Row[]) => [
   ...rows.map(row => ({ value: row.name, label: optionLabel(row) })),
 ]
 
-/** The button in the prompt footer: it opens the dock pane, so the dock stays reachable when another mod holds the band. */
+/** The button in the prompt footer: it opens the dock pane, so the dock stays reachable when the band is collapsed or another mod holds it. */
 export function Footer({ Box, Button }: FooterEls, below: RenderElement, label: string, onPress: () => void) {
   return (
     <Box flexDirection="row" alignItems="center" columnGap={1}>
