@@ -1,16 +1,16 @@
 {
   "name": "delegate",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "author": {
     "name": "pk-cr"
   },
-  "description": "Consistent subagent deployment. A short delegation policy for the model, one nudge when a turn reads a lot without delegating, a check on each Agent call (deny once if the brief is vague or untagged, then add a return-format and done-when footer, block agents that start agents), caps on how many run at once, warnings at token and five-hour-window levels, five role agents, and /delegate score. Works beside agent-radar, which still picks model and effort. Reads usage numbers, tool names and Agent call fields. Sends nothing out and keeps only counts.",
+  "description": "Consistent subagent deployment. A short delegation policy for the model, written from your caps, one nudge when a turn reads a lot without delegating, a check on each Agent call (deny a vague or untagged brief once, then add a return-format and done-when footer, block agents that start agents), caps on how many run at once, in a turn and in a session, warnings at token and five-hour-window levels, five role agents, and /delegate score with a rank and a streak. Works beside agent-radar, which still picks model and effort. Reads usage numbers, tool names and Agent call fields. Sends nothing out and keeps only counts.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "policyText": {
       "type": "boolean",
       "title": "Add the delegation policy to the system prompt",
-      "description": "Adds a short policy section to the system prompt and one note to the Agent tool's description. Takes effect for new sessions.",
+      "description": "Adds a short policy section to the system prompt and one note to the Agent tool's description. Both are written from the options below, so they name your caps and ask for the difficulty tag only when a brief without it is refused. The note also asks the model to prefer the delegate:* role agents. Takes effect for new sessions.",
       "default": true
     },
     "nudge": {
@@ -22,13 +22,13 @@
     "nudgeRun": {
       "type": "number",
       "title": "Read-only calls before the nudge",
-      "description": "How many read-only calls in a row make a turn read-heavy. 0 turns the nudge off.",
+      "description": "How many read-only calls in a row make a turn read-heavy. 0 or less turns the nudge off.",
       "default": 6
     },
     "normalise": {
       "type": "boolean",
       "title": "Check each Agent call",
-      "description": "Deny a vague or untagged brief once, then add a return-format, done-when and no-spawn footer to a brief that lacks them.",
+      "description": "Deny a vague or untagged brief once, then add a return-format, done-when and no-spawn footer to a brief that lacks them. A brief is vague when it is under 250 characters and names no path, file, URL, code span or symbol. The same brief sent again goes through, and one task is denied twice at most.",
       "default": true
     },
     "requireTag": {
@@ -40,49 +40,49 @@
     "blockNested": {
       "type": "boolean",
       "title": "Block agents that start agents",
-      "description": "A general-purpose, Explore or Plan subagent may not start another agent. Orchestrator agents from other plugins are not blocked.",
+      "description": "A built-in subagent (general-purpose, Explore, Plan, claude, claude-code-guide or statusline-setup) may not start another agent. Orchestrator agents from other plugins are not blocked.",
       "default": true
     },
     "maxLive": {
       "type": "number",
       "title": "Most agents running at once",
-      "description": "A new agent is denied while this many run. 0 turns the cap off.",
+      "description": "A new agent is denied while this many run. Forks, teammates and workflow agents are not counted and not denied. 0 or less turns the cap off.",
       "default": 8
     },
     "maxTurn": {
       "type": "number",
       "title": "Most agents started in one turn",
-      "description": "0 turns the cap off.",
+      "description": "Subagent starts do not begin a new turn: the count runs from one prompt of yours to the answer. 0 or less turns the cap off.",
       "default": 16
     },
     "maxSession": {
       "type": "number",
       "title": "Most agents started in one session",
-      "description": "0 turns the cap off.",
+      "description": "The count goes on when the session is resumed. /delegate reset clears it. 0 or less turns the cap off.",
       "default": 25
     },
     "warnTokens": {
       "type": "number",
       "title": "Subagent token warning",
-      "description": "A toast shows when the subagents of this session have used this many input, cache-write and output tokens. Warn only: nothing is denied. 0 turns it off.",
+      "description": "A toast shows when the subagents of this session have used this many input, cache-write and output tokens. Forks, teammates and workflow agents are not counted. Warn only: nothing is denied. 0 or less turns it off.",
       "default": 2500000
     },
     "alertTokens": {
       "type": "number",
       "title": "Subagent token alert",
-      "description": "A second, stronger toast at this many tokens. Warn only. 0 turns it off.",
+      "description": "A second, stronger toast at this many tokens. Warn only. 0 or less turns it off.",
       "default": 5000000
     },
     "warnWindow": {
       "type": "number",
       "title": "Five-hour window warning (percent)",
-      "description": "A toast shows when the five-hour window passes this percent. Warn only. 0 turns it off.",
+      "description": "A toast shows when the five-hour window passes this percent. Warn only. 0 or less turns it off.",
       "default": 80
     },
     "alertWindow": {
       "type": "number",
       "title": "Five-hour window alert (percent)",
-      "description": "A second toast at this percent. Warn only. 0 turns it off.",
+      "description": "A second toast at this percent. Warn only. 0 or less turns it off.",
       "default": 92
     }
   },
