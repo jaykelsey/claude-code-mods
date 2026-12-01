@@ -343,7 +343,14 @@ def paint(g, pal, scale, ox=0, oy=0, img=None, crop_rows=None):
             c = pal[g[y][x]] if g[y][x] is not None else ol.get((x, y))
             if c: d.rectangle([ox + x * scale, oy + y * scale, ox + (x + 1) * scale - 1, oy + (y + 1) * scale - 1], fill=c)
 
-def font(n): return ImageFont.truetype('/System/Library/Fonts/Menlo.ttc', n)
+def font(n):
+    # Menlo on macOS, then a common monospace font elsewhere, then PIL's own font: the renderers run anywhere.
+    for path in ('/System/Library/Fonts/Menlo.ttc', '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+                 '/usr/share/fonts/dejavu/DejaVuSansMono.ttf', 'DejaVuSansMono.ttf', 'C:/Windows/Fonts/consola.ttf'):
+        try: return ImageFont.truetype(path, n)
+        except OSError: pass
+    try: return ImageFont.load_default(n)
+    except TypeError: return ImageFont.load_default()   # Pillow before 10.1 has one size only
 
 def sheet(name='1-crew.png', scale=11, light=False):
     names = list(LOOKS)
