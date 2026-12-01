@@ -4,6 +4,8 @@ Clawd, a pixel mascot at the right end of the band above the prompt. The other m
 
 ## Scenes
 
+![All sixteen scenes, each on a dark and a light band](docs/scenes.png)
+
 | Trigger | Scene |
 | --- | --- |
 | Main turn starts | working (laptop) |

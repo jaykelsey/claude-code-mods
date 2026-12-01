@@ -27,7 +27,9 @@ Then run `/reload-plugins`. A session that already runs an older version of a mo
 | [`session-pulse`](session-pulse/) | A board (`/pulse`) of every session on this machine with a status mark per session, a one-line band, and an optional pin while waiting. |
 | [`usage-meter`](usage-meter/) | Meter for tokens, cost, context and rate limits, with a band, a pane and toasts. |
 
-`agent-radar-art/` holds the Python sources for agent-radar's pixel characters. It is not a plugin.
+![The agent-radar studio crew, and the gladiators who take their desks while /gauntlet runs](docs/cast.png)
+
+`agent-radar-art/` holds the Python sources for agent-radar's pixel characters, and `icons/make_icons.py` draws each mod's listing icon. Neither is a plugin.
 
 ## Develop
 
