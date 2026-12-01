@@ -97,12 +97,15 @@ export type PanelActions = {
   onPick: (name: string) => void
 }
 
-/** The line that says where the dock looked, and what went wrong when something did. */
+/** The line that says where the dock looked: the plugins folder whose registry it read, the dev-mods folder, and this session's part of it. */
 export function whereLine(scan: Scan): string {
   if (scan.at === 0) return 'Not scanned yet.'
-  const folder = scan.devMods === '' ? 'no mods folder was worked out' : `mods folder: ${scan.devMods}`
+  const parts: string[] = []
+  if (scan.plugins !== undefined && scan.plugins !== '') parts.push(`installed plugins: ${scan.plugins}`)
+  if (scan.devMods !== '') parts.push(`mods folder: ${scan.devMods}`)
+  if (scan.sessionDir !== '') parts.push(`this session loads: ${scan.sessionDir}`)
 
-  return scan.sessionDir === '' ? folder : `${folder} · this session loads: ${scan.sessionDir}`
+  return parts.length === 0 ? 'No installed plugins and no dev-mods folder were found.' : parts.join(' · ')
 }
 
 const actionLabel = (row: Row): string => (row.window === undefined ? 'details' : row.isOpen ? 'close' : 'open')

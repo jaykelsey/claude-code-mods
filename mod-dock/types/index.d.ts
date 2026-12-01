@@ -10,7 +10,7 @@ export type DiskMod = {
   version: string
   /** The manifest's description, clipped. */
   description: string
-  /** Folder of the copy the dock shows: this session's own when it has one, else the highest version. */
+  /** Folder of the copy the dock shows: this session's own when it has one, else the installed one, else the highest version. */
   path: string
   /** How many folders hold a mod of this name. */
   copies: number
@@ -18,11 +18,15 @@ export type DiskMod = {
   inSession: boolean
   /** True when the copy shown is the installed one (the folder the engine loads for an installed plugin). Absent in values an older version stored. */
   isInstalled?: boolean
-  /** True when the copy shown sits in a marketplace folder, the folder `sync.sh` installs from. Absent in values an older version stored. */
+  /** True when the copy shown sits in a marketplace that is a folder on disk, which Claude Code reads in place. Absent in values an older version stored. */
   isMarket?: boolean
+  /** The marketplace the copy shown belongs to, as `/plugin install` names it after the `@`. Absent when none is known. */
+  market?: string
+  /** True when the copy shown was found in the folder the dock itself sits in. Absent in values an older version stored. */
+  isBeside?: boolean
 }
 
-/** A plugin seen on the slash-command list, which is the engine's one passive sign that it is loaded. */
+/** A plugin seen on the slash-command list: a sign that it is loaded, and the one sign where the host serves no plugin list. */
 export type LoadedMod = {
   name: string
   /** The first slash command the plugin owns, without the slash. */
@@ -33,11 +37,13 @@ export type LoadedMod = {
 export type Scan = {
   /** Clock time of the scan, 0 before the first. */
   at: number
-  /** The mods folder that was listed, empty when none could be worked out. */
+  /** The dev-mods folder that was listed, or that the person named; empty when there is none to list. */
   devMods: string
+  /** The plugins folder whose registry of installed plugins was read; empty when none was. Absent in values an older version stored. */
+  plugins?: string
   /** The folder this session loads, empty when the dock does not sit in one. */
   sessionDir: string
-  /** A short plain sentence when a folder could not be read, else empty. */
+  /** A short plain sentence when a folder could not be found or read, else empty. */
   error: string
 }
 

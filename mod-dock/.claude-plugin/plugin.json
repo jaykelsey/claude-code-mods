@@ -1,7 +1,7 @@
 {
   "name": "mod-dock",
-  "version": "0.4.0",
-  "description": "A dock above the prompt that lists every mod you have built, marks which are loaded in this session, and opens or closes each mod's window with one click. A Mods N/M button in the prompt footer and the /dock pane reach the same list when another mod holds the band. A mod that is not loaded is never copied or loaded by the dock: a pick says to run /reload-plugins (installed) or sync.sh (not installed). Shows an installed mod's installed version. Reads mod manifests, the installed-plugin registry and the slash-command list. Writes nothing, sends nothing out and stores nothing.",
+  "version": "0.5.0",
+  "description": "A dock above the prompt that lists your mods (the ones you installed, and any written in a session), marks which are loaded in this session, and opens or closes each mod's window with one click. A Mods N/M button in the prompt footer and the /dock pane reach the same list when the band is out of sight. The dock never installs or loads a mod: a pick of one that is not loaded says which step does, /reload-plugins for an installed mod or /plugin install for one that is not. Shows an installed mod's installed version. Reads mod manifests, the installed-plugin registry, the engine's plugin list, the slash-command list and three environment variables that say where Claude Code keeps its files. Writes nothing, sends nothing out and stores nothing.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "hidden": {
@@ -13,8 +13,8 @@
     "modsDir": {
       "type": "string",
       "title": "Mods folder",
-      "description": "Folder that holds one sub-folder per session, each with mods inside (the dev-mods folder). Leave empty to find it from where the dock itself is installed.",
-      "default": "hot-reload-on"
+      "description": "Leave empty: the dock finds Claude Code's own folder by itself. To override, name a dev-mods folder (one sub-folder per session, each with mods inside); installed plugins are then read from the plugins folder beside it.",
+      "default": ""
     }
   },
   "author": {

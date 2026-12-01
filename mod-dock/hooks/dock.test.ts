@@ -7,11 +7,15 @@ import {
   actionNote,
   buildRows,
   chipLabel,
+  claudeDirOf,
   compareVersions,
   hiddenNames,
+  homeOf,
   isSafeName,
+  joinPath,
   loadedFrom,
   mergeCopies,
+  namedFolder,
   notSeenNote,
   hasModules,
   installedPlaces,
@@ -153,8 +157,11 @@ function engine(on: On, setup: Partial<World> = {}): World {
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   // A Windows path is written with backslashes all through, any other with slashes.
   const under = (dir: string): string => `${dir}${dir.includes('\\') ? '\\' : '/'}`
+  // Off Windows the engine takes a path that starts with a drive letter for one under the working directory and puts that
+  // folder in front of it: the stand-in takes the lead off again, so the test sees the path the dock asked for.
+  const asked = (path: string): string => path.replace(/^\/.*?(?=[A-Za-z]:\\)/, '')
   on('fs.list', (_$, e) => {
-    const dir = e.path ?? ''
+    const dir = asked(e.path ?? '')
     world.lists.push(dir)
     if (world.isListFailing) throw new Error('EACCES')
     const prefix = under(dir)
@@ -168,16 +175,19 @@ function engine(on: On, setup: Partial<World> = {}): World {
 
     return { value: [...seen].map(([name, kind]) => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })) }
   })
-  on('fs.exists', (_$, e) => ({
-    value: world.roots.includes(e.path) || Object.keys(world.files).some(path => path === e.path || path.startsWith(under(e.path))),
-  }))
+  on('fs.exists', (_$, e) => {
+    const at = asked(e.path)
+
+    return { value: world.roots.includes(at) || Object.keys(world.files).some(path => path === at || path.startsWith(under(at))) }
+  })
   on('state.get', { plugin: 'engine', key: 'plugins' }, () => ({
     value: { value: world.plugins, version: world.plugins === undefined ? 0 : 1 },
   }))
   on('fs.read', (_$, e) => {
-    world.reads.push(e.path)
-    const text = world.files[e.path]
-    if (text === undefined || world.unreadable.includes(e.path)) throw new Error('ENOENT')
+    const path = asked(e.path)
+    world.reads.push(path)
+    const text = world.files[path]
+    if (text === undefined || world.unreadable.includes(path)) throw new Error('ENOENT')
 
     return { value: text }
   })
@@ -343,10 +353,94 @@ describe('reading mods', () => {
   })
 
   test('the scan is planned from where the dock sits, or from the folder the person names', () => {
-    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '')).toEqual({ devMods: '/home/u/.claude/dev-mods', sessionId: 'abc', flat: '' })
-    expect(planOf('/home/u/claude/mods/mod-dock', '')).toEqual({ devMods: '/home/u/.claude/dev-mods', sessionId: '', flat: '/home/u/claude/mods' })
-    expect(planOf('/opt/mods/mod-dock', '')).toEqual({ devMods: '', sessionId: '', flat: '/opt/mods' })
-    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '/x/dev/')).toEqual({ devMods: '/x/dev', sessionId: 'abc', flat: '' })
+    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '')).toEqual({
+      devMods: '/home/u/.claude/dev-mods',
+      plugins: '/home/u/.claude/plugins',
+      sessionId: 'abc',
+      flat: '',
+      isNamed: false,
+    })
+    expect(planOf('/home/u/claude/mods/mod-dock', '')).toEqual({
+      devMods: '/home/u/.claude/dev-mods',
+      plugins: '/home/u/.claude/plugins',
+      sessionId: '',
+      flat: '/home/u/claude/mods',
+      isNamed: false,
+    })
+    expect(planOf('/opt/mods/mod-dock', '')).toEqual({ devMods: '', plugins: '', sessionId: '', flat: '/opt/mods', isNamed: false })
+    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '/x/dev/')).toEqual({
+      devMods: '/x/dev',
+      plugins: '/x/plugins',
+      sessionId: 'abc',
+      flat: '',
+      isNamed: true,
+    })
+  })
+
+  test('a dock installed from a marketplace sits in the plugin cache: the folders come from the home folder, and its neighbours are not scanned', () => {
+    const root = '/Users/pat/.claude/plugins/cache/claude-code-mods/mod-dock/0.5.0'
+    const plan = { devMods: '/Users/pat/.claude/dev-mods', plugins: '/Users/pat/.claude/plugins', sessionId: '', flat: '', isNamed: false }
+    expect(planOf(root, '', { home: '/Users/pat' })).toEqual(plan)
+    // with nothing from the environment, the dock's own path still shows where Claude Code's folder is
+    expect(planOf(root, '', {})).toEqual(plan)
+    expect(planOf('/root/.claude/plugins/cache/m/mod-dock/0.5.0', '')).toMatchObject({ devMods: '/root/.claude/dev-mods', plugins: '/root/.claude/plugins' })
+  })
+
+  test('the home folder can be anywhere, and CLAUDE_CONFIG_DIR stands in for its .claude folder', () => {
+    expect(planOf('/srv/mods/mod-dock', '', { home: '/root' })).toEqual({
+      devMods: '/root/.claude/dev-mods',
+      plugins: '/root/.claude/plugins',
+      sessionId: '',
+      flat: '/srv/mods',
+      isNamed: false,
+    })
+    expect(planOf('/srv/mods/mod-dock', '', { home: '/var/lib/ci/' })).toMatchObject({ plugins: '/var/lib/ci/.claude/plugins' })
+    expect(planOf('/srv/mods/mod-dock', '', { home: '/' })).toMatchObject({ plugins: '/.claude/plugins' })
+    expect(planOf('/srv/mods/mod-dock', '', { home: '/root', configDir: '/data/claude/' })).toMatchObject({
+      devMods: '/data/claude/dev-mods',
+      plugins: '/data/claude/plugins',
+    })
+    expect(claudeDirOf('/srv/mods/mod-dock', { home: '  ', configDir: '' })).toBe('')
+    // the environment is asked first, so a dock run from one home's session folder lists the home the session has
+    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '', { home: '/home/u' })).toMatchObject({ sessionId: 'abc', flat: '' })
+    expect(planOf('/home/u/.claude/dev-mods/abc/mod-dock', '', { home: '/home/other' })).toEqual({
+      devMods: '/home/other/.claude/dev-mods',
+      plugins: '/home/other/.claude/plugins',
+      sessionId: '',
+      flat: '/home/u/.claude/dev-mods/abc',
+      isNamed: false,
+    })
+  })
+
+  test('a Windows path keeps its backslashes, and its home is USERPROFILE', () => {
+    const cache = 'C:\\Users\\pat\\.claude\\plugins\\cache\\claude-code-mods\\mod-dock\\0.5.0'
+    const plan = {
+      devMods: 'C:\\Users\\pat\\.claude\\dev-mods',
+      plugins: 'C:\\Users\\pat\\.claude\\plugins',
+      sessionId: '',
+      flat: '',
+      isNamed: false,
+    }
+    expect(planOf(cache, '', { profile: 'C:\\Users\\pat' })).toEqual(plan)
+    expect(planOf(cache, '', {})).toEqual(plan)
+    // a shell on Windows may point HOME at a folder of its own: Claude Code goes by USERPROFILE there
+    expect(homeOf(cache, { home: 'C:\\cygwin64\\home\\pat', profile: 'C:\\Users\\pat' })).toBe('C:\\Users\\pat')
+    expect(homeOf('/home/pat/mods/mod-dock', { home: '/home/pat', profile: 'C:\\Users\\pat' })).toBe('/home/pat')
+    expect(homeOf(cache, { home: 'C:\\Users\\pat' })).toBe('C:\\Users\\pat')
+    expect(planOf('C:\\Users\\pat\\.claude\\dev-mods\\abc\\mod-dock', '', { profile: 'c:\\users\\pat\\' })).toMatchObject({ sessionId: 'abc', flat: '' })
+    expect(planOf('D:\\work\\mods\\mod-dock', '', { profile: 'C:\\Users\\pat' })).toMatchObject({ flat: 'D:\\work\\mods' })
+    expect(planOf('D:\\work\\mods\\mod-dock', 'D:\\work\\dev-mods\\')).toMatchObject({ devMods: 'D:\\work\\dev-mods', plugins: 'D:\\work\\plugins' })
+    expect(joinPath('C:\\Users\\pat', '.claude', 'plugins')).toBe('C:\\Users\\pat\\.claude\\plugins')
+    expect(joinPath('C:/Users/pat/', 'x')).toBe('C:/Users/pat/x')
+    expect(joinPath('/mods', 's1', 'notes')).toBe('/mods/s1/notes')
+  })
+
+  test('the old default of the mods folder option, hot-reload-on, names no folder', () => {
+    expect(namedFolder('hot-reload-on')).toBe('')
+    expect(namedFolder(' hot-reload-on ')).toBe('')
+    expect(namedFolder('')).toBe('')
+    expect(namedFolder(' /x/dev/ ')).toBe('/x/dev')
+    expect(planOf('/srv/mods/mod-dock', 'hot-reload-on', { home: '/root' })).toMatchObject({ devMods: '/root/.claude/dev-mods', isNamed: false })
   })
 
   test('versions compare number by number', () => {
@@ -540,15 +634,42 @@ describe('a mod that is not loaded', () => {
   const rowsOf = (disk: DiskMod[]) =>
     buildRows({ disk, loaded: [], panes: [], hidden: [], selfRoot: '/self' })
   const only = disk({ name: 'orphan', path: '/home/u/.claude/dev-mods/s1/orphan' })
-  const market = disk({ name: 'fresh', path: '/home/u/claude/mods/fresh', isMarket: true })
-  const installed = disk({ name: 'notes', path: '/home/u/claude/mods/notes', isMarket: true, isInstalled: true })
+  const market = disk({ name: 'fresh', path: '/home/u/claude/mods/fresh', isMarket: true, market: 'my-mods' })
+  const installed = disk({ name: 'notes', path: '/home/u/claude/mods/notes', isMarket: true, isInstalled: true, market: 'my-mods' })
 
-  test('a mod in a marketplace folder that is not installed is told to run sync.sh', () => {
+  test('a mod in a marketplace folder that is not installed is told the /plugin install line for that marketplace', () => {
     const row = rowsOf([market]).find(one => one.name === 'fresh')
     expect(row?.isMarket).toBe(true)
-    expect(row?.reason).toBe('In your mods folder but not installed. Run /home/u/claude/mods/sync.sh in your Terminal.')
-    expect(row && actionNote(row)).toBe('not installed: run sync.sh')
-    expect(row && unloadedNote(row)).toBe('fresh is not installed. Run /home/u/claude/mods/sync.sh in your Terminal.')
+    expect(row?.reason).toBe('In the my-mods marketplace but not installed. /plugin install fresh@my-mods installs it.')
+    expect(row && actionNote(row)).toBe('not installed')
+    expect(row && unloadedNote(row)).toBe('fresh is not installed. Run /plugin install fresh@my-mods.')
+  })
+
+  test('a marketplace mod whose marketplace name was not kept is still told where to install it', () => {
+    const row = rowsOf([disk({ name: 'fresh', path: '/home/u/claude/mods/fresh', isMarket: true })]).find(one => one.name === 'fresh')
+    expect(row?.reason).toBe('In a marketplace folder but not installed. /plugin installs it from there.')
+    expect(row && unloadedNote(row)).toBe('fresh is not installed. /plugin installs it from its marketplace.')
+  })
+
+  test('a mod found only beside the dock is said to be not installed, with the one way to load it from a folder', () => {
+    const row = rowsOf([disk({ name: 'side', path: '/work/mods/side', isBeside: true })]).find(one => one.name === 'side')
+    expect(row?.isBeside).toBe(true)
+    expect(row?.reason).toBe(
+      'In the folder the dock is in, but not installed, so this session does not load it. Starting Claude Code with --plugin-dir and its folder loads it for one session.',
+    )
+    expect(row && actionNote(row)).toBe('not installed')
+    expect(row && unloadedNote(row)).toBe(
+      'side is not installed: it is only in /work/mods/side. To load it for one session, start Claude Code with --plugin-dir and that folder.',
+    )
+    // installed or in a marketplace, the folder beside the dock is spoken of as that
+    expect(rowsOf([disk({ name: 'side', isBeside: true, isInstalled: true })]).find(one => one.name === 'side')?.isBeside).toBe(false)
+    expect(rowsOf([disk({ name: 'side', isBeside: true, isMarket: true, market: 'm' })]).find(one => one.name === 'side')?.isBeside).toBe(false)
+  })
+
+  test('no advice names a script the person does not have', () => {
+    for (const row of rowsOf([only, market, installed, disk({ name: 'side', isBeside: true }), disk({ name: 'lost', inSession: true })])) {
+      expect(`${row.reason} ${unloadedNote(row)} ${actionNote(row)}`).not.toMatch(/sync\.sh|your mods folder/)
+    }
   })
 
   test('an installed mod is told to reload, even when its folder is also a marketplace folder', () => {
@@ -559,13 +680,15 @@ describe('a mod that is not loaded', () => {
     expect(row && unloadedNote(row)).toBe('notes is installed but not loaded in this session. Run /reload-plugins.')
   })
 
-  test('a mod only in a dev-mods folder is told to move into the mods folder, and nothing offers to load it', () => {
+  test('a mod only in a dev-mods folder is said to be not installed, and nothing offers to load it', () => {
     const row = rowsOf([only]).find(one => one.name === 'orphan')
     expect(row && actionNote(row)).toBe('not loaded here')
     expect(row && unloadedNote(row)).toBe(
-      "orphan is only in /home/u/.claude/dev-mods/s1/orphan. Move it into your mods folder, then run that folder's sync.sh.",
+      'orphan is not installed: it is only in /home/u/.claude/dev-mods/s1/orphan. To load it for one session, start Claude Code with --plugin-dir and that folder.',
     )
-    expect(row?.reason).toContain('Only in a dev-mods folder')
+    expect(row?.reason).toBe(
+      'Only in a dev-mods folder, where Claude Code keeps a mod written in a session, and not loaded in this session. Starting Claude Code with --plugin-dir and its folder loads it for one session.',
+    )
   })
 
   test('a note says why a mod loaded in this session\u2019s folder was not seen', () => {
@@ -575,11 +698,21 @@ describe('a mod that is not loaded', () => {
 
   test('a marketplace copy is shown over a newer dev copy, and the flags of one folder found twice are joined', () => {
     const dev = found({ name: 'a', path: '/m/s1/a', version: '0.9.0' })
-    const market = found({ name: 'a', path: '/market/a', version: '0.2.0', isMarket: true })
-    expect(mergeCopies([dev, market])[0]).toMatchObject({ path: '/market/a', isMarket: true, copies: 2 })
+    const market = found({ name: 'a', path: '/market/a', version: '0.2.0', isMarket: true, market: 'my-mods' })
+    expect(mergeCopies([dev, market])[0]).toMatchObject({ path: '/market/a', isMarket: true, market: 'my-mods', copies: 2 })
     const both = mergeCopies([market, found({ name: 'a', path: '/market/a', version: '0.2.0', isInstalled: true })])
     expect(both).toHaveLength(1)
-    expect(both[0]).toMatchObject({ copies: 1, isInstalled: true, isMarket: true })
+    expect(both[0]).toMatchObject({ copies: 1, isInstalled: true, isMarket: true, market: 'my-mods' })
+  })
+
+  test('the dock\u2019s own folder that is also a marketplace folder is one copy, known by its marketplace', () => {
+    const beside = found({ name: 'a', path: '/market/a', isBeside: true })
+    const market = found({ name: 'a', path: '/market/a', isMarket: true, market: 'my-mods' })
+    const merged = mergeCopies([beside, market])
+    expect(merged).toEqual([expect.objectContaining({ copies: 1, isMarket: true, market: 'my-mods', isBeside: true })])
+    expect(rowsOf(merged).find(one => one.name === 'a')).toMatchObject({ isMarket: true, isBeside: false, market: 'my-mods' })
+    // found beside the dock and nowhere else, it carries no marketplace
+    expect(mergeCopies([beside])[0]).toEqual({ name: 'a', version: '1.0.0', description: '', path: '/market/a', copies: 1, inSession: false, isBeside: true })
   })
 
   test('only plain names join into a path', () => {
@@ -588,6 +721,78 @@ describe('a mod that is not loaded', () => {
     expect(isSafeName('..')).toBe(false)
     expect(isSafeName('a/b')).toBe(false)
     expect(isSafeName('')).toBe(false)
+  })
+})
+
+describe('what the engine says is loaded', () => {
+  const rowsOf = (plugins: { name: string; scope: string; state: string }[] | undefined, loaded: { name: string; command: string }[] = []) =>
+    buildRows({
+      disk: [
+        disk({ name: 'clawd', isInstalled: true }),
+        disk({ name: 'notes', isInstalled: true }),
+        disk({ name: 'agent-radar', isInstalled: true }),
+      ],
+      loaded,
+      plugins,
+      panes: [],
+      hidden: [],
+      selfRoot: '/self',
+    })
+  const row = (rows: ReturnType<typeof buildRows>, name: string) => rows.find(one => one.name === name)
+
+  test('a mod with no slash command is loaded when the engine lists it as on', () => {
+    const rows = rowsOf([
+      { name: 'clawd', scope: 'user', state: 'enabled' },
+      { name: 'agent-radar@claude-code-mods', scope: 'user', state: 'enabled' },
+    ])
+    expect(row(rows, 'clawd')).toMatchObject({ status: 'loaded', command: '' })
+    expect(row(rows, 'clawd')?.reason).toMatch(/^Loaded in this session; the path and version are the installed copy.s/)
+    expect(row(rows, 'agent-radar')?.status).toBe('loaded')
+    expect(row(rows, 'notes')).toMatchObject({ status: 'idle', isOff: false, hasError: false })
+  })
+
+  test('with no list from the engine, or a plugin it does not name, a slash command is the sign', () => {
+    expect(row(rowsOf(undefined), 'clawd')?.status).toBe('idle')
+    expect(row(rowsOf(undefined, [{ name: 'notes', command: 'notes' }]), 'notes')?.status).toBe('loaded')
+    expect(row(rowsOf([{ name: 'clawd', scope: 'user', state: 'enabled' }], [{ name: 'notes', command: 'notes' }]), 'notes')?.status).toBe('loaded')
+  })
+
+  test('a mod the engine lists as turned off is told how to turn it on, not to reload', () => {
+    const off = row(rowsOf([{ name: 'notes', scope: 'user', state: 'disabled' }]), 'notes')
+    expect(off).toMatchObject({ status: 'idle', isOff: true })
+    expect(off?.reason).toBe('Turned off: the engine lists it as disabled. Turn it on in /plugin, then run /reload-plugins.')
+    expect(off && actionNote(off)).toBe('turned off')
+    expect(off && unloadedNote(off)).toBe('notes is turned off. Turn it on in /plugin, then run /reload-plugins.')
+  })
+
+  test('a mod the engine lists with an error is said so, loaded or not', () => {
+    const broken = row(rowsOf([{ name: 'notes', scope: 'user', state: 'failed' }]), 'notes')
+    expect(broken).toMatchObject({ status: 'idle', hasError: true })
+    expect(broken?.reason).toBe('Not loaded in this session. The engine reports an error loading it, which the debug log (claude --debug) names.')
+    expect(broken && actionNote(broken)).toBe('load error')
+    expect(broken && unloadedNote(broken)).toBe(
+      'notes is not loaded. The engine reports an error loading it, which the debug log (claude --debug) names.',
+    )
+    const half = row(rowsOf([{ name: 'notes', scope: 'user', state: 'failed' }], [{ name: 'notes', command: 'notes' }]), 'notes')
+    expect(half?.status).toBe('loaded')
+    expect(half?.reason).toMatch(/^Loaded in this session, seen through \/notes.*The engine reports an error loading it/)
+  })
+
+  test('a plugin the engine lists that is no mod on disk gets no row, unless the dock knows its window', () => {
+    const rows = buildRows({
+      disk: [],
+      loaded: [],
+      plugins: [
+        { name: 'cc-plugin-verbs', scope: 'builtin', state: 'enabled' },
+        { name: 'gauntlet', scope: 'user', state: 'enabled' },
+        { name: 'usage-meter', scope: 'user', state: 'enabled' },
+        { name: 'agent-radar', scope: 'user', state: 'disabled' },
+      ],
+      panes: [],
+      hidden: [],
+      selfRoot: '/self',
+    })
+    expect(rows.map(one => one.name)).toEqual(['mod-dock', 'usage-meter'])
   })
 })
 
@@ -987,8 +1192,8 @@ describe('the dock', () => {
 
     expect(world.toasts).toEqual([
       'installed-mod is installed but not loaded in this session. Run /reload-plugins.',
-      'fresh-mod is not installed. Run /market/sync.sh in your Terminal.',
-      'notes is only in /mods/s2/notes. Move it into your mods folder, then run that folder\'s sync.sh.',
+      'fresh-mod is not installed. Run /plugin install fresh-mod@claude-code-mods.',
+      'notes is not installed: it is only in /mods/s2/notes. To load it for one session, start Claude Code with --plugin-dir and that folder.',
     ])
     expect(world.writes).toEqual([])
     expect(JSON.stringify(world.files)).toBe(before)

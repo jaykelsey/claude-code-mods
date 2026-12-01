@@ -1,15 +1,19 @@
-// mod-dock: a one-line band above the prompt that lists every mod, marks which
+// mod-dock: a one-line band above the prompt that lists your mods, marks which
 // are loaded in this session and opens or closes each mod's window, plus a
 // /dock pane with the full list and details. A pick of a mod that is not loaded
-// opens nothing and says what to do: the dock never loads or copies a mod.
+// opens nothing and says what to do: the dock never installs or loads a mod.
 //
-// What it reads: each mod's manifest on disk (`$.fs.list` and `$.fs.read`), the
-// engine's installed-plugin registry and marketplace list (two JSON files), the
-// slash-command list (`$.command.list`, names and owning plugin only) and the
-// `ui.open` and `ui.close` events (a pane id and who closed it). It never reads a
-// prompt, an answer or thinking text.
+// What it reads: the engine's installed-plugin registry and marketplace list
+// (two JSON files in the plugins folder), each mod's manifest and hooks.json on
+// disk (`$.fs.list`, `$.fs.read`, `$.fs.exists`), the engine's own plugin list
+// (`engine.plugins` in `$.state`: names and whether each is on), the
+// slash-command list (`$.command.list`, names and owning plugin only), three
+// environment variables that say where Claude Code keeps its files
+// (`CLAUDE_CONFIG_DIR`, `HOME`, `USERPROFILE`) and the `ui.open` and `ui.close`
+// events (a pane id and who closed it). It never reads a prompt, an answer or
+// thinking text.
 //
-// It writes nothing: no `$.fs.write`, and no network, process, environment,
+// It writes nothing: no `$.fs.write`, no `$.env.set`, and no network, process,
 // settings, tool, prompt or store call. It logs nothing.
 
 import { atom, read, update } from 'claude-code'
@@ -19,6 +23,7 @@ import type { DockUi, Scan } from '../types'
 import {
   DOCK_PANE,
   DOCK_TITLE,
+  HOOKS,
   MANIFEST,
   RESCAN_MS,
   buildRows,
@@ -26,6 +31,7 @@ import {
   hasModules,
   hiddenNames,
   installedPlaces,
+  joinPath,
   loadedFrom,
   mergeCopies,
   notSeenNote,
@@ -34,7 +40,6 @@ import {
   parseManifest,
   parseMarkets,
   planOf,
-  pluginsDirOf,
   sameDisk,
   sameLoaded,
   sameScan,
@@ -42,7 +47,7 @@ import {
   uiOf,
   unloadedNote,
 } from './dock'
-import type { Found, Row } from './dock'
+import type { Env, Found, Row } from './dock'
 import { Band, Footer, Panel } from './views'
 
 const disk = atom({ plugin: 'mod-dock', key: 'disk' } as const, [])
@@ -50,6 +55,9 @@ const loaded = atom({ plugin: 'mod-dock', key: 'loaded' } as const, [])
 const panes = atom({ plugin: 'mod-dock', key: 'panes' } as const, [])
 const ui = atom({ plugin: 'mod-dock', key: 'ui' } as const, { isExpanded: false, focus: '', picks: 0 } satisfies DockUi)
 const scan = atom({ plugin: 'mod-dock', key: 'scan' } as const, { at: 0, devMods: '', sessionDir: '', error: '' } satisfies Scan)
+
+/** The engine's own list of the plugins the session loaded: read-only, and undefined where the host serves none. */
+const enginePlugins = { plugin: 'engine', key: 'plugins' } as const
 
 /** What the options hold: the mods to leave out, and the mods folder the person named. */
 type Opts = { hidden: readonly string[]; modsDir: string }
@@ -66,26 +74,53 @@ async function guard<T>(run: () => Promise<T>): Promise<T | undefined> {
 // ---------------------------------------------------------------------------
 // Reading mods
 
+/** Reads the three variables that say where Claude Code keeps its files. One the session may not read counts as unset. */
+async function envOf($: EngineInterface): Promise<Env> {
+  return {
+    configDir: await guard(() => $.env.get('CLAUDE_CONFIG_DIR')),
+    home: await guard(() => $.env.get('HOME')),
+    profile: await guard(() => $.env.get('USERPROFILE')),
+  }
+}
+
+/** Whether a plugin folder is a mod: its hooks.json names a hooks module. */
+async function isMod($: EngineInterface, path: string): Promise<boolean> {
+  const hooks = await guard(() => $.fs.read(joinPath(path, ...HOOKS)))
+
+  return hasModules(typeof hooks === 'string' ? hooks : undefined)
+}
+
 /**
- * The mods one folder holds: each sub-folder with a readable `.claude-plugin/plugin.json`. A marketplace folder also holds
- * plugins that are not mods, so there a sub-folder counts only when its hooks.json names a hooks module.
+ * What a folder of mods is to the scan: a session's own folder in dev-mods (`isSession` for the one this session loads), a
+ * marketplace by its name, or the folder the dock itself sits in.
  */
-async function foundIn($: EngineInterface, dir: string, isSession: boolean, isMarket: boolean): Promise<Found[]> {
+type Place = { isSession?: boolean; market?: string; isBeside?: boolean }
+
+/**
+ * The mods one folder holds: each sub-folder with a readable `.claude-plugin/plugin.json`. A session's folder holds only mods.
+ * A marketplace folder and the dock's own folder also hold plugins that are not mods (skills, commands, an MCP server), so
+ * there a sub-folder counts only when its hooks.json names a hooks module.
+ */
+async function foundIn($: EngineInterface, dir: string, place: Place): Promise<Found[]> {
   const entries = (await guard(() => $.fs.list(dir))) ?? []
   const found = await Promise.all(
     entries
-      // A mod's folder never starts with a dot: `.claude` and `.claude-plugin` sit beside the mods in the mods folder.
+      // A mod's folder never starts with a dot: `.claude` and `.claude-plugin` sit beside the mods in a mods folder.
       .filter(entry => entry.kind === 'dir' && !entry.name.startsWith('.'))
       .map(async (entry): Promise<Found | undefined> => {
-        const path = `${dir}/${entry.name}`
-        if (isMarket) {
-          const hooks = await guard(() => $.fs.read(`${path}/hooks/hooks.json`))
-          if (!hasModules(typeof hooks === 'string' ? hooks : undefined)) return undefined
-        }
-        const text = await guard(() => $.fs.read(`${path}/${MANIFEST}`))
+        const path = joinPath(dir, entry.name)
+        if ((place.market !== undefined || place.isBeside === true) && !(await isMod($, path))) return undefined
+        const text = await guard(() => $.fs.read(joinPath(path, ...MANIFEST)))
         const manifest = typeof text === 'string' ? parseManifest(text) : undefined
+        if (manifest === undefined) return undefined
 
-        return manifest === undefined ? undefined : { ...manifest, path, isSession, ...(isMarket && { isMarket: true }) }
+        return {
+          ...manifest,
+          path,
+          isSession: place.isSession === true,
+          ...(place.market !== undefined && { isMarket: true, market: place.market }),
+          ...(place.isBeside === true && { isBeside: true }),
+        }
       }),
   )
 
@@ -93,54 +128,63 @@ async function foundIn($: EngineInterface, dir: string, isSession: boolean, isMa
 }
 
 /**
- * The mods the engine installs from: the registry names each installed plugin's folder (a plugin whose marketplace is a folder
- * is read in place there, so that folder's manifest is the version a session loads), and each marketplace that is a folder
- * holds the mods `sync.sh` would install. Plugins without a hooks module are not mods.
+ * The mods the engine installs: the registry names each installed plugin's folder (a plugin whose marketplace is a folder on
+ * disk is read in place there, so that folder's manifest is the version a session loads), and each such marketplace also
+ * holds the mods that could be installed from it. Plugins without a hooks module are not mods. `hasRegistry` says whether
+ * the registry file was there to read.
  */
-async function registryFound($: EngineInterface, devMods: string): Promise<Found[]> {
-  const dir = pluginsDirOf(devMods)
-  if (dir === '') return []
-  const registry = await guard(() => $.fs.read(`${dir}/installed_plugins.json`))
-  const markets = parseMarkets(await guard(() => $.fs.read(`${dir}/known_marketplaces.json`)))
+async function registryFound($: EngineInterface, dir: string): Promise<{ found: Found[]; hasRegistry: boolean }> {
+  if (dir === '') return { found: [], hasRegistry: false }
+  const registry = await guard(() => $.fs.read(joinPath(dir, 'installed_plugins.json')))
+  const markets = parseMarkets(await guard(() => $.fs.read(joinPath(dir, 'known_marketplaces.json'))))
   const installed = await Promise.all(
     parseInstalled(typeof registry === 'string' ? registry : undefined).map(async (one): Promise<Found | undefined> => {
       for (const path of installedPlaces(one, markets)) {
-        const hooks = await guard(() => $.fs.read(`${path}/hooks/hooks.json`))
-        if (!hasModules(typeof hooks === 'string' ? hooks : undefined)) continue
-        const text = await guard(() => $.fs.read(`${path}/${MANIFEST}`))
+        if (!(await isMod($, path))) continue
+        const text = await guard(() => $.fs.read(joinPath(path, ...MANIFEST)))
         const manifest = typeof text === 'string' ? parseManifest(text) : undefined
-        if (manifest !== undefined) return { ...manifest, path, isSession: false, isInstalled: true }
+        if (manifest !== undefined) return { ...manifest, path, isSession: false, isInstalled: true, market: one.market }
       }
 
       return undefined
     }),
   )
-  const folders = await Promise.all([...markets.values()].map(place => foundIn($, place, false, true)))
+  const folders = await Promise.all([...markets].map(([market, place]) => foundIn($, place, { market })))
 
-  return [...installed.filter((one): one is Found => one !== undefined), ...folders.flat()]
+  return { found: [...installed.filter((one): one is Found => one !== undefined), ...folders.flat()], hasRegistry: typeof registry === 'string' }
 }
 
-/** Lists the mods folder and every session folder in it, and keeps one entry per mod name. */
+/**
+ * Reads the installed plugins, the dev-mods folder with every session folder in it, and the folder the dock sits in, and
+ * keeps one entry per mod name.
+ */
 async function scanDisk($: EngineInterface, override: string): Promise<void> {
-  const plan = planOf($.plugin.root, override)
+  const plan = planOf($.plugin.root, override, await envOf($))
   const found: Found[] = []
   const problems: string[] = []
+  let devMods = plan.devMods
   if (plan.devMods !== '') {
     const sessions = await guard(() => $.fs.list(plan.devMods))
-    if (sessions === undefined) {
-      problems.push(`Could not list ${plan.devMods}.`)
-    } else {
+    if (sessions !== undefined) {
       const groups = await Promise.all(
         sessions
           .filter(entry => entry.kind === 'dir')
-          .map(entry => foundIn($, `${plan.devMods}/${entry.name}`, entry.name === plan.sessionId, false)),
+          .map(entry => foundIn($, joinPath(plan.devMods, entry.name), { isSession: entry.name === plan.sessionId })),
       )
       for (const group of groups) found.push(...group)
+    } else if (plan.isNamed || (await guard(() => $.fs.exists(plan.devMods))) === true) {
+      problems.push(`Could not list ${plan.devMods}.`)
+    } else {
+      // Claude Code makes its dev-mods folder when a session first writes a mod, so one that is not there is no fault.
+      devMods = ''
     }
   }
-  if (plan.flat !== '') found.push(...(await foundIn($, plan.flat, false, false)))
-  found.push(...(await registryFound($, plan.devMods)))
-  if (plan.devMods === '' && plan.flat === '') problems.push('No mods folder was worked out. Set Mods folder in /config.')
+  if (plan.flat !== '') found.push(...(await foundIn($, plan.flat, { isBeside: true })))
+  const registry = await registryFound($, plan.plugins)
+  found.push(...registry.found)
+  if (plan.plugins === '') {
+    problems.push('Could not work out where Claude Code keeps its files, so installed mods are not listed. Set Mods folder in /config.')
+  }
   // State is written only when the scan found something new, so a scan that changes nothing redraws nothing.
   if (found.length > 0 || problems.length === 0) {
     const mods = mergeCopies(found)
@@ -148,8 +192,9 @@ async function scanDisk($: EngineInterface, override: string): Promise<void> {
   }
   const now: Scan = {
     at: await $.clock.now(),
-    devMods: plan.devMods,
-    sessionDir: plan.devMods === '' || plan.sessionId === '' ? '' : `${plan.devMods}/${plan.sessionId}`,
+    devMods,
+    plugins: registry.hasRegistry ? plan.plugins : '',
+    sessionDir: devMods === '' || plan.sessionId === '' ? '' : joinPath(devMods, plan.sessionId),
     error: problems.join(' '),
   }
   if (!sameScan(await read($, scan), now)) await update($, scan, () => now)
@@ -164,6 +209,8 @@ async function rowsOf($: EngineInterface, hidden: readonly string[]): Promise<Ro
   return buildRows({
     disk: await read($, disk),
     loaded: await read($, loaded),
+    // Read while a band or pane draws, this has the engine draw it again when a plugin is loaded, turned off or reloaded.
+    plugins: await guard(() => read($, enginePlugins)),
     panes: await read($, panes),
     hidden,
     selfRoot: $.plugin.root,
@@ -216,7 +263,7 @@ async function flipWindow($: EngineInterface, row: Row): Promise<void> {
   }
 }
 
-/** Reads which plugins own a slash command: the engine's one passive sign of what is loaded. */
+/** Reads which plugins own a slash command: a sign of what is loaded, and the command the dock names for each mod. */
 async function refreshLoaded($: EngineInterface): Promise<void> {
   const commands = await guard(() => $.command.list())
   if (commands === undefined) return
@@ -224,7 +271,7 @@ async function refreshLoaded($: EngineInterface): Promise<void> {
   if (!sameLoaded(await read($, loaded), now)) await update($, loaded, () => now)
 }
 
-/** Reads the mods folder and the command list again: a mod made or loaded since shows without a click. */
+/** Reads the folders and the command list again: a mod installed, made or loaded since shows without a click. */
 async function rescan($: EngineInterface, opts: Opts): Promise<void> {
   await scanDisk($, opts.modsDir)
   await refreshLoaded($)
@@ -268,6 +315,7 @@ export const register: Register = (on, options) => {
     modsDir: typeof options.modsDir === 'string' ? options.modsDir : '',
   }
   let pending: { cancel: () => void } | undefined
+  let ticking: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
     await guard(() =>
@@ -280,13 +328,15 @@ export const register: Register = (on, options) => {
     // Other mods register their commands in their own session.start, so read the list again a moment later.
     $.clock.after(100, () => void guard(() => scanDisk($, opts.modsDir)))
     $.clock.after(1500, () => void guard(() => refreshLoaded($)))
-    // A mod made later, in this session or another, shows up on the next pass.
-    $.clock.every(RESCAN_MS, () => void guard(() => rescan($, opts)))
+    // A mod installed or made later, in this session or another, shows up on the next pass. One timer at a time: a session
+    // that starts again in this environment stops the timer of the start before.
+    ticking?.cancel()
+    ticking = $.clock.every(RESCAN_MS, () => void guard(() => rescan($, opts)))
 
     return next(e)
   })
 
-  // A mod that loads later (a hot reload, a new mod in this session, or one the dock just copied) registers its command after the dock started.
+  // A mod that loads later (a hot reload, a /reload-plugins, a new mod in this session) registers its command after the dock started.
   on('command.register', async ($, e, next) => {
     const done = await next(e)
     pending?.cancel()
@@ -319,7 +369,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'dock' }, async ($, e) => {
     const word = e.args.trim()
     if (word !== '' && word !== 'refresh') {
-      return { text: 'Usage: /dock opens the list of mods. /dock refresh reads the mods folder and the command list again.' }
+      return { text: 'Usage: /dock opens the list of mods. /dock refresh reads the folders and the command list again.' }
     }
     await guard(() => rescan($, opts))
     const summary = summaryOf(await rowsOf($, opts.hidden), true)
@@ -336,7 +386,7 @@ export const register: Register = (on, options) => {
     if (othersOf(rows).length === 0) return next(e)
     const { isExpanded } = await uiNow($)
     const { Box, Text, Button, Select } = $.ui.resolve(e)
-    // Another mod may draw this band too: keep what is beneath and put ours under it.
+    // The band is one row to a plugin and this is the dock's: keep what a hook beneath put in the row and draw ours under it.
     const below = await next(e)
 
     return (
@@ -353,7 +403,7 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // The footer button: the dock stays one click away when another mod holds the band above the prompt.
+  // The footer button: the dock stays one click away when the band is collapsed or another mod takes its row out.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     const rows = await rowsOf($, opts.hidden)
     const below = await next(e)
