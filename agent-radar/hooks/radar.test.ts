@@ -1142,7 +1142,7 @@ describe('chooseRoute', () => {
     expect(chooseRoute(facts(LOOKUP_ASK), { mode: 'auto', ceiling: 'session' }, 'high')?.why).not.toContain('capped')
   })
 
-  test('keeps an allowed model the call names, and still picks the effort', () => {
+  test('keeps a model the call names, and still picks the effort', () => {
     const named = chooseRoute(facts({ ...HARD_ASK, model: 'opus' }), AUTO)
     expect(named).not.toHaveProperty('model')
     expect(named).toMatchObject({ effort: 'xhigh' })
@@ -1163,7 +1163,7 @@ describe('chooseRoute', () => {
     })
   })
 
-  test('no route ever names haiku or fable, in model or tier, for engine and delegate agents', () => {
+  test('the router\'s own pick never names haiku or fable, and it never changes a model the call names, for engine and delegate agents', () => {
     const asks = {
       lookup: LOOKUP_ASK,
       routine: { subagentType: 'general-purpose', description: 'Add pagination', prompt: 'Implement pagination.' },
@@ -1175,7 +1175,7 @@ describe('chooseRoute', () => {
     } as const
     const providers = [{ plugin: 'engine', tier: 'core' }, DELEGATE.provider] as const
     const parents = ['claude-haiku-4-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1']
-    const models = [undefined, 'haiku', 'fable', 'sonnet', 'opus']
+    const models = [undefined, 'haiku', 'fable', 'sonnet', 'opus', 'inherit', 'my-gateway-model']
     let count = 0
     for (const provider of providers) {
       for (const ask of Object.values(asks)) {
@@ -1187,37 +1187,60 @@ describe('chooseRoute', () => {
                 const route = chooseRoute(input, { mode: 'auto', ceiling }, parentEffort)
                 count += 1
                 expect(route?.model ?? '').not.toMatch(/haiku|fable/)
-                expect(route?.tier ?? '').not.toMatch(/haiku|fable/)
                 expect(route?.baseTier ?? '').not.toMatch(/haiku|fable/)
-                // A blocked model the call names is always swapped, never kept.
-                if (model === 'haiku' || model === 'fable') expect(route?.model).toBeDefined()
+                // A model the call names is never swapped: the route sends none in its place.
+                if (model !== undefined) expect(route?.model).toBeUndefined()
+                else expect(route?.tier ?? '').not.toMatch(/haiku|fable/)
               }
             }
           }
         }
       }
     }
-    expect(count).toBe(2 * 7 * 4 * 2 * 5 * 3)
+    expect(count).toBe(2 * 7 * 4 * 2 * 7 * 3)
   })
 
-  test('an engine agent whose call names fable or haiku gets the router\'s pick, and the why says so', () => {
-    const fable = chooseRoute(facts({ ...HARD_ASK, model: 'fable' }), AUTO)
-    expect(fable).toMatchObject({ kind: 'hard', model: 'opus', tier: 'opus', effort: 'xhigh', isApplied: true })
-    expect(fable?.why).toContain('fable not allowed')
-    expect(fable?.why).not.toContain('model set by the call')
-    const haiku = chooseRoute(facts({ ...LOOKUP_ASK, model: 'haiku' }), AUTO)
-    expect(haiku).toMatchObject({ kind: 'lookup', model: 'claude-sonnet-5-5', tier: 'sonnet' })
-    expect(haiku?.why).toContain('haiku not allowed')
+  test('an engine agent whose call names haiku, fable or an id the router does not know keeps it: only the effort is picked', () => {
+    for (const model of ['haiku', 'fable', 'inherit', 'my-gateway-model', 'arn:aws:bedrock:us-east-1:1234:application-inference-profile/abc']) {
+      const hard = chooseRoute(facts({ ...HARD_ASK, model }), AUTO)
+      expect(hard).not.toHaveProperty('model')
+      expect(hard).toMatchObject({ kind: 'hard', effort: 'xhigh', isApplied: true })
+      expect(hard?.why).toContain('model set by the call')
+      expect(hard?.why).not.toContain('not allowed')
+      const lookup = chooseRoute(facts({ ...LOOKUP_ASK, model }), { mode: 'auto', ceiling: 'session' }, 'high')
+      expect(lookup).not.toHaveProperty('model')
+      expect(lookup).toMatchObject({ kind: 'lookup', effort: 'medium' })
+    }
   })
 
-  test('a custom agent whose call names fable gets opus, haiku gets sonnet, and others stay kept', () => {
+  test('a custom agent is kept as defined whatever model its call names: haiku, fable or one unknown', () => {
     const custom = { provider: { plugin: 'acme', tier: 'user' } } as const
-    expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model: 'fable' }), AUTO)).toMatchObject({ kind: 'kept', model: 'opus', isApplied: true })
-    expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model: 'haiku' }), AUTO)).toMatchObject({ kind: 'kept', model: 'sonnet', isApplied: true })
     const plain = { kind: 'kept', why: 'custom agent, kept as defined', isApplied: false }
-    expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model: 'sonnet' }), AUTO)).toEqual(plain)
-    expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model: 'opus' }), AUTO)).toEqual(plain)
+    for (const model of ['fable', 'haiku', 'sonnet', 'opus', 'inherit', 'my-gateway-model']) {
+      expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model }), AUTO)).toEqual(plain)
+      expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom, model }), { mode: 'auto', ceiling: 'session' })).toEqual(plain)
+    }
     expect(chooseRoute(facts({ ...LOOKUP_ASK, ...custom }), AUTO)).toEqual(plain)
+  })
+
+  test('under the session cap nothing is raised past a session the router cannot place: no model is picked, only the effort', () => {
+    const SESSION: RouterSettings = { mode: 'auto', ceiling: 'session' }
+    for (const parentModel of ['my-gateway-model', 'gpt-oss-120b', '']) {
+      const capped = chooseRoute(facts({ ...HARD_ASK, parentModel }), SESSION, 'high')
+      expect(capped).not.toHaveProperty('model')
+      expect(capped).toMatchObject({ kind: 'hard', effort: 'high', maxEffort: 'high', isApplied: true })
+      expect(capped?.why).toContain('unknown: model left alone')
+      expect(chooseRoute(facts({ ...roleAsk('builder', 'deep'), parentModel }), SESSION, 'high')).not.toHaveProperty('model')
+      // With the ceiling at raise the router picks as ever: Sonnet or Opus, by the task.
+      expect(chooseRoute(facts({ ...HARD_ASK, parentModel }), AUTO)).toMatchObject({ model: 'opus' })
+      expect(chooseRoute(facts({ ...LOOKUP_ASK, parentModel }), AUTO)).toMatchObject({ model: 'sonnet' })
+    }
+    // A known session is held to its own tier: Sonnet stays Sonnet, and Haiku gets the floor.
+    expect(chooseRoute(facts(HARD_ASK), SESSION)).toMatchObject({ model: 'claude-sonnet-5-5' })
+    expect(chooseRoute(facts({ ...HARD_ASK, parentModel: 'claude-haiku-4-5' }), SESSION)).toMatchObject({ model: 'sonnet' })
+    // Fable sits above Opus: Opus is within its ceiling.
+    expect(chooseRoute(facts({ ...HARD_ASK, parentModel: 'claude-fable-5-1' }), SESSION)).toMatchObject({ model: 'opus' })
+    expect(chooseRoute(facts({ ...roleAsk('builder', 'hard'), parentModel: 'claude-fable-5-1' }), SESSION)).toMatchObject({ model: 'opus' })
   })
 
   test('a fable parent never passes its model down: the route gets the alias', () => {
@@ -1230,12 +1253,12 @@ describe('chooseRoute', () => {
     expect(['sonnet', 'opus']).toContain(capped?.model)
   })
 
-  test('in suggest mode a custom agent that names fable is not applied', () => {
+  test('in suggest mode a custom agent that names fable is kept too, with no model suggested', () => {
     const route = chooseRoute(
       facts({ ...LOOKUP_ASK, provider: { plugin: 'acme', tier: 'user' }, model: 'fable' }),
       { mode: 'suggest', ceiling: 'raise' },
     )
-    expect(route).toMatchObject({ kind: 'kept', model: 'opus', isApplied: false })
+    expect(route).toEqual({ kind: 'kept', why: 'custom agent, kept as defined', isApplied: false })
   })
 })
 
@@ -1301,13 +1324,19 @@ describe('chooseRoute for delegate roles', () => {
     expect(both?.why).toBe('delegate role, tagged hard: opus · model set by the call · effort set by the call')
   })
 
-  test('a call that names haiku or fable is still swapped; a hard tag swaps it to opus', () => {
+  test('a call that names haiku, fable or an unknown id keeps it, tagged hard or not: a hard tag raises only the effort', () => {
     const haiku = chooseRoute(facts({ ...roleAsk('builder', 'hard'), model: 'haiku' }), AUTO)
-    expect(haiku).toMatchObject({ kind: 'hard', model: 'opus', tier: 'opus', isApplied: true })
-    expect(haiku?.why).toBe('delegate role, tagged hard: opus · haiku not allowed')
-    expect(chooseRoute(facts({ ...roleAsk('builder', 'deep'), model: 'fable' }), AUTO)).toMatchObject({ model: 'opus', effort: 'xhigh' })
-    expect(chooseRoute(facts({ ...roleAsk('builder', 'routine'), model: 'haiku' }), AUTO)).toMatchObject({ kind: 'kept', model: 'sonnet', isApplied: true })
-    expect(chooseRoute(facts({ ...roleAsk('scout'), model: 'fable' }), AUTO)).toMatchObject({ kind: 'kept', model: 'opus', isApplied: true })
+    expect(haiku).not.toHaveProperty('model')
+    expect(haiku).toMatchObject({ kind: 'hard', tier: 'haiku', effort: 'high', isRaiseOnly: true, isApplied: true })
+    expect(haiku?.why).toBe('delegate role, tagged hard: opus · model set by the call')
+    for (const model of ['fable', 'inherit', 'my-gateway-model']) {
+      const deep = chooseRoute(facts({ ...roleAsk('builder', 'deep'), model }), AUTO)
+      expect(deep).not.toHaveProperty('model')
+      expect(deep).not.toHaveProperty('tier')
+      expect(deep).toMatchObject({ effort: 'xhigh' })
+    }
+    expect(chooseRoute(facts({ ...roleAsk('builder', 'routine'), model: 'haiku' }), AUTO)).toEqual(plain)
+    expect(chooseRoute(facts({ ...roleAsk('scout'), model: 'fable' }), AUTO)).toEqual(plain)
   })
 
   test('under the session cap a session below opus raises no model, and the effort is held to the session', () => {
@@ -1315,7 +1344,7 @@ describe('chooseRoute for delegate roles', () => {
     expect(capped).not.toHaveProperty('model')
     expect(capped).toMatchObject({ kind: 'hard', effort: 'high', maxEffort: 'high', isRaiseOnly: true })
     expect(capped?.why).toBe('delegate role, tagged deep: opus · capped to the session')
-    expect(chooseRoute(facts({ ...roleAsk('builder', 'hard'), model: 'haiku' }), SESSION)).toMatchObject({ model: 'claude-sonnet-5-5' })
+    expect(chooseRoute(facts({ ...roleAsk('builder', 'hard'), model: 'haiku' }), SESSION)).not.toHaveProperty('model')
     const fromOpus = chooseRoute(facts({ ...roleAsk('builder', 'hard'), parentModel: 'claude-opus-5-5' }), SESSION, 'xhigh')
     expect(fromOpus).toMatchObject({ model: 'claude-opus-5-5', effort: 'high' })
     expect(fromOpus?.why).toBe('delegate role, tagged hard: opus')
@@ -1414,8 +1443,23 @@ describe('route book', () => {
     expect(claimed.byAgent['a1']).toBe(route)
     expect(claimed.pending).toEqual([])
     expect(claimRoute(claimed, 'a1', 'Explore', 'Find')).toBe(claimed)
-    // The answer that follows keeps the claimed pick.
-    expect(settleRoute(claimed, 'tu1', 'a1', other).byAgent['a1']).toBe(route)
+    // The answer that follows brings the agent's own pick: it wins over the one the step claimed.
+    expect(settleRoute(claimed, 'tu1', 'a1', other).byAgent['a1']).toBe(other)
+  })
+
+  test('two spawns at once with one type and description end with their own picks, whichever step came first', () => {
+    const second = { ...entry, toolUseId: 'tu2', route: other }
+    let book = addPending(addPending(empty, entry), second)
+    // The second spawn's agent steps first, and claims the first pending pick: the wrong one.
+    book = claimRoute(book, 'b', 'Explore', 'Find')
+    book = claimRoute(book, 'a', 'Explore', 'Find')
+    expect([book.byAgent['a'], book.byAgent['b']]).toEqual([other, route])
+    // Each answer names its own call: the picks are put right, and nothing is left pending.
+    book = settleRoute(book, 'tu2', 'b', other)
+    book = settleRoute(book, 'tu1', 'a', route)
+    expect(book.byAgent['a']).toBe(route)
+    expect(book.byAgent['b']).toBe(other)
+    expect(book.pending).toEqual([])
   })
 
   test('a refused spawn drops its pick', () => {
@@ -1633,12 +1677,12 @@ describe('routing v2', () => {
     expect(wilsonLower(0, 0)).toBe(0)
   })
 
-  test('history counts runs per kind and tier, old records on their old tier, and the haiku share', () => {
+  test('history counts runs per kind and tier, old records on their old tier, and the routed runs', () => {
     const old = outcome({ kind: 'routine' })
     const history = historyFrom([old, routine(), routine({ struggled: true }), outcome({ kind: 'lookup', tier: 'haiku' })])
     expect(history.tiers['routine:sonnet']).toEqual({ runs: 1, ok: 1 })
     expect(history.tiers['routine:haiku']).toEqual({ runs: 2, ok: 1 })
-    expect(history.haikuShare).toBe(1)
+    expect(history).not.toHaveProperty('haikuShare')
     expect(history.routedRuns).toBe(3)
   })
 
@@ -1671,7 +1715,7 @@ describe('routing v2', () => {
     expect(route).toMatchObject({ kind: 'routine', tier: 'sonnet', baseTier: 'sonnet', effort: 'medium' })
     expect(route).not.toHaveProperty('isProven')
     const verdict = { kind: 'routine', tier: 'sonnet', effort: 'medium', why: 'x' } as const
-    expect(downMove(verdict, proven, AUTO, 'seed-1')).toBeUndefined()
+    expect(downMove(verdict, proven, 'seed-1')).toBeUndefined()
   })
 
   test('no run tries a cheaper tier from sonnet, for any seed', () => {
@@ -1679,19 +1723,11 @@ describe('routing v2', () => {
     const seeds = Array.from({ length: 200 }, (_, i) => `seed-${i}`)
     for (const kind of ['lookup', 'routine', 'careful'] as const) {
       const verdict = { kind, tier: 'sonnet', effort: 'medium', why: 'x' } as const
-      expect(seeds.filter(seed => downMove(verdict, baseline, AUTO, seed) !== undefined)).toEqual([])
-      expect(seeds.filter(seed => downMove(verdict, baseline, { ...AUTO, target: 0.9 }, seed) !== undefined)).toEqual([])
+      expect(seeds.filter(seed => downMove(verdict, baseline, seed) !== undefined)).toEqual([])
     }
     const hardVerdict = { kind: 'hard', tier: 'opus', effort: 'xhigh', why: 'x' } as const
-    expect(seeds.filter(seed => downMove(hardVerdict, baseline, AUTO, seed) !== undefined)).toEqual([])
+    expect(seeds.filter(seed => downMove(hardVerdict, baseline, seed) !== undefined)).toEqual([])
     expect(seedFraction('a')).toBe(seedFraction('a'))
-  })
-
-  test('a haiku target raises how often runs try haiku while the share is below it', () => {
-    const history = historyFrom(Array.from({ length: 10 }, (_, at) => outcome({ kind: 'routine', tier: 'sonnet', at })))
-    expect(exploreRate(AUTO, history)).toBe(0.1)
-    expect(Math.abs(exploreRate({ ...AUTO, target: 0.3 }, history) - 0.3) < 1e-9).toBe(true)
-    expect(Math.abs(exploreRate({ ...AUTO, target: 0.1 }, history) - 0.15) < 1e-9).toBe(true)
   })
 
   test('an over-budget run counts as a struggle; a try teaches its tier but never raises the kind', () => {
@@ -1702,12 +1738,16 @@ describe('routing v2', () => {
     expect(lessonsFrom(tries).routine).toBeUndefined()
   })
 
-  test('/radar target haiku sets the share to aim for, and the settings line says it', () => {
-    expect(parseRadarArgs('target haiku 30%')).toEqual({ kind: 'set', change: { target: 0.3 } })
-    expect(parseRadarArgs('target haiku 30')).toEqual({ kind: 'set', change: { target: 0.3 } })
-    expect(parseRadarArgs('target off')).toEqual({ kind: 'set', change: { target: undefined } })
-    expect(parseRadarArgs('target haiku lots').kind).toBe('bad')
-    expect(routingWords({ ...AUTO, target: 0.3 })).toBe('mode auto, ceiling raise, models sonnet and opus only, haiku target 30% (unused: haiku is off)')
+  test('/radar target haiku is gone: haiku is off, so it did nothing; the usage, the settings line and the stats say nothing of it', () => {
+    for (const gone of ['target haiku 30%', 'target haiku 30', 'target off', 'target haiku lots']) {
+      const parsed = parseRadarArgs(gone)
+      expect(parsed.kind).toBe('bad')
+      if (parsed.kind === 'bad') expect(parsed.usage).not.toMatch(/target|haiku/)
+    }
+    expect(routingWords({ ...AUTO, target: 0.3 } as RouterSettings)).toBe('mode auto, ceiling raise, models sonnet and opus only')
+    const routed = Array.from({ length: 12 }, (_, at) => outcome({ kind: 'routine', tier: 'sonnet', at }))
+    expect(describeLessons(routed)).toBe('routine: 12 runs, 0% struggled, about 1k tokens each · sonnet 12 (100% ok) · budget 600k')
+    expect(describeLessons(routed)).not.toMatch(/On haiku/)
   })
 })
 
@@ -2775,6 +2815,126 @@ describe('session', () => {
     await ui.unmount()
   })
 
+  test('/radar mode and /radar ceiling are saved on disk and come back in the next session, before its first spawn', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    expect((await $.command.run(radarArgs('mode suggest'))).text).toBe('Routing: mode suggest, ceiling raise, models sonnet and opus only.')
+    expect(world.store.get('router')).toEqual({ mode: 'suggest', ceiling: 'raise' })
+    await $.command.run(radarArgs('ceiling session'))
+    expect(world.store.get('router')).toEqual({ mode: 'suggest', ceiling: 'session' })
+    await $.command.run(radarArgs('mode off'))
+    expect(world.store.get('router')).toEqual({ mode: 'off', ceiling: 'session' })
+  })
+
+  test('/radar learn is this session\'s switch: it writes nothing to disk', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    expect((await $.command.run(radarArgs('learn off'))).text).toBe('Routing: mode auto, ceiling raise, models sonnet and opus only, learning off.')
+    expect(world.store.has('router')).toBe(false)
+  })
+
+  test('saved router settings load at the start: a router turned off stays off', async ($, on) => {
+    const world = engine(on)
+    world.store.set('router', { mode: 'off', ceiling: 'session' })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    expect((await $.command.run(radarArgs('status'))).text).toContain('Routing: mode off.')
+    await $.agent.spawn(spawnInput({ ...HARD_ASK }))
+    expect(world.spawned[0]).not.toHaveProperty('model')
+    expect((await $.command.run(radarArgs('mode auto'))).text).toBe('Routing: mode auto, ceiling session, models sonnet and opus only.')
+    expect(asRouter({ mode: 'suggest', ceiling: 'raise', extra: 1 })).toEqual({ mode: 'suggest', ceiling: 'raise' })
+    for (const bad of [undefined, null, 'off', { mode: 'loud', ceiling: 'raise' }, { mode: 'off' }, { ceiling: 'session' }]) expect(asRouter(bad)).toBeUndefined()
+  })
+
+  test('a malformed save leaves the router at its defaults', async ($, on) => {
+    const world = engine(on)
+    world.store.set('router', { mode: 'loud', ceiling: 7 })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    expect((await $.command.run(radarArgs('status'))).text).toContain('Routing: mode auto, ceiling raise, models sonnet and opus only.')
+  })
+
+  test('a model the call names is sent as named, haiku and unknown ids too; only a call that names none is routed', async ($, on) => {
+    const world = engine(on)
+    for (const model of ['haiku', 'fable', 'inherit', 'my-gateway-model']) {
+      await $.agent.spawn(spawnInput({ ...HARD_ASK, model, tool_use_id: `tu-${model}` }))
+      expect(world.spawned.at(-1)?.model).toBe(model)
+    }
+    await $.agent.spawn(spawnInput({ ...HARD_ASK, provider: { plugin: 'acme', tier: 'user' }, subagentType: 'acme:helper', model: 'fable', tool_use_id: 'tu-custom' }))
+    expect(world.spawned.at(-1)?.model).toBe('fable')
+    await $.agent.spawn(spawnInput({ ...HARD_ASK, tool_use_id: 'tu-none' }))
+    expect(world.spawned.at(-1)?.model).toBe('opus')
+    // Under the session cap too: nothing is swapped for Opus above a Sonnet session.
+    await $.command.run(radarArgs('ceiling session'))
+    for (const model of ['haiku', 'fable', 'my-gateway-model']) {
+      await $.agent.spawn(spawnInput({ ...HARD_ASK, model, tool_use_id: `tu-capped-${model}` }))
+      expect(world.spawned.at(-1)?.model).toBe(model)
+    }
+    await $.agent.spawn(spawnInput({ ...HARD_ASK, tool_use_id: 'tu-capped-none' }))
+    expect(world.spawned.at(-1)?.model).toBe('claude-sonnet-5-5')
+  })
+
+  test('a spawn that breaks leaves no pick behind for another agent to claim', async ($, on) => {
+    let isBroken = true
+    const world = engine(on, TEXT_STEP, {
+      beforeAnswer: async () => {
+        if (isBroken) throw new Error('the spawn broke')
+      },
+    })
+    await expect($.agent.spawn(spawnInput({ ...LOOKUP_ASK, tool_use_id: 'tu-broken' }))).rejects.toBeDefined()
+    // With the router off, a spawn of the same type and description gets no pick: its steps go out as they came.
+    isBroken = false
+    await $.command.run(radarArgs('mode off'))
+    await $.agent.spawn(spawnInput({ ...LOOKUP_ASK, tool_use_id: 'tu-later' }))
+    world.listed = [{ id: 'a1', type: LOOKUP_ASK.subagentType, description: LOOKUP_ASK.description, status: 'running' } as AgentInfo]
+    await run($.turn.step(stepOf({ effort: 'xhigh', agentId: 'a1' })))
+    expect(world.steps.at(-1)?.effort).toBe('xhigh')
+  })
+
+  test('a call that breaks while it waits for approval leaves no mark: no toast, no "needs approval"', async ($, on) => {
+    const world = engine(on, TEXT_STEP, {
+      checkDecision: 'ask',
+      whileAsked: async () => undefined,
+      duringToolCall: async () => {
+        throw new Error('the tool broke')
+      },
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
+    await expect($.tool.call({ tool: 'Bash', command: 'make clean', tool_use_id: 'tu-9', agentId: 'a1' } as never)).rejects.toBeDefined()
+    await world.clock.advance(3000)
+    expect(world.toasts).toEqual([])
+    const pane = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agents', props: PANE })
+    expect(await pane.find({ type: 'Text', text: /needs approval/ })).toBeUndefined()
+    await pane.unmount()
+  })
+
+  test('a second start in the same environment stops the first one\'s timers: one tick a second, not two', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    const one = world.listCalls
+    await world.clock.advance(3000)
+    expect(world.listCalls - one).toBe(3)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    const three = world.listCalls
+    await world.clock.advance(3000)
+    expect(world.listCalls - three).toBe(3)
+    // The live timer too: this session still beats.
+    expect(ownFile(world)?.id).toBe('s1')
+  })
+
+  test('the live timer\'s work never rejects: its timer calls it unawaited', async ($, on) => {
+    engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    const memory = newLiveMemory()
+    // A `$` whose clock fails, as an engine call can while the session goes down.
+    const broken = { clock: { now: async () => Promise.reject(new Error('the clock is gone')) } } as never
+    await expect(syncLive(broken, memory)).resolves.toBeUndefined()
+    expect(memory.isSyncing).toBe(false)
+  })
+
   test('an effort the Agent call names stays, and the model is still picked', async ($, on) => {
     const world = engine(on, TEXT_STEP, {
       duringToolCall: async call => {
@@ -2889,7 +3049,7 @@ describe('other sessions', () => {
     expect(settledLead({ model: '', phase: 'thinking' })).toEqual({ model: '', phase: 'idle' })
   })
 
-  test('the file holds what the cards show: calls with a short argument and file base names, never an answer', () => {
+  test('the file holds what the cards show, less what could hold a secret: no command line, pattern, query or answer, and a file by its base name', () => {
     const rows = [
       row({
         id: 'a1',
@@ -2903,7 +3063,13 @@ describe('other sessions', () => {
         tokens: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 300 },
         startedAt: 1000,
         tools: 3,
-        trail: [{ tool: 'Grep', detail: 'loadConfig' }, { tool: 'Bash', detail: 'x'.repeat(90) }],
+        trail: [
+          { tool: 'Bash', detail: 'curl -H "Authorization: Bearer ARG-SECRET" https://api.test' },
+          { tool: 'Bash', detail: 'Run the tests', isSaid: true },
+          { tool: 'WebSearch', detail: 'ARG-SECRET merger rumour' },
+          { tool: 'Read', detail: 'read.ts' },
+          { tool: 'Grep', detail: 'loadConfig' },
+        ],
         toolCounts: { Grep: 2, Bash: 1 },
         files: ['/private/path/edited.ts'],
         reads: ['/private/path/read.ts', '/private/path/other.ts'],
@@ -2955,14 +3121,20 @@ describe('other sessions', () => {
           type: 'Explore',
           status: 'running',
           phase: 'tool',
-          doing: 'Searching "loadConfig"',
-          call: { tool: 'Grep', detail: 'loadConfig' },
+          doing: 'reading',
+          call: { tool: 'Grep' },
           tools: 3,
           tokenCounts: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 300 },
           seat: 1,
           files: ['edited.ts'],
           reads: 2,
-          trail: [{ tool: 'Grep', detail: 'loadConfig' }, { tool: 'Bash', detail: `${'x'.repeat(59)}…` }],
+          trail: [
+            { tool: 'Bash', detail: 'curl' },
+            { tool: 'Bash', detail: 'Run the tests' },
+            { tool: 'WebSearch', detail: '' },
+            { tool: 'Read', detail: 'read.ts' },
+            { tool: 'Grep', detail: '' },
+          ],
           toolCounts: { Grep: 2, Bash: 1 },
           route: { kind: 'lookup', model: 'haiku', effort: 'low', why: 'lookup: Explore, find', isApplied: true },
         },
@@ -2986,10 +3158,57 @@ describe('other sessions', () => {
       ],
       spend: { lookup: 6500, routine: 0, careful: 0, hard: 0 },
     })
-    // An answer never goes in, nor a full path: only a file's base name.
+    // An answer never goes in, nor a full path: only a file's base name. Nor a command's arguments, a pattern or a query.
     expect(JSON.stringify(file)).not.toContain('ANSWER-SECRET')
     expect(JSON.stringify(file)).not.toContain('/private/path')
+    expect(JSON.stringify(file)).not.toMatch(/ARG-SECRET|loadConfig|Authorization/)
     expect(parseLiveFile(JSON.stringify(file))).toEqual(file)
+  })
+
+  test('a Bash call goes out as its own description, else as its program\'s name alone; a Grep or a web search as its tool alone', () => {
+    expect(programOf('curl -H "Authorization: Bearer sk-live-123" https://api.test/v1')).toBe('curl')
+    expect(programOf('cd /home/user/project && API_KEY=sk-live-123 OTHER="a b" sudo -u deploy /usr/local/bin/deployctl push --token sk-live-123')).toBe('deployctl')
+    expect(programOf('export API_KEY=sk-live-123')).toBe('export')
+    expect(programOf('  git   status ')).toBe('git')
+    expect(programOf('./scripts/run-tests.sh --all')).toBe('run-tests.sh')
+    // Anything that is no plain name gives nothing: a lone assignment, a value cut mid-quote, a substitution.
+    for (const none of ['API_KEY=sk-live-123', 'TOKEN="sk live 123…', 'TOKEN=$(cat ~/.secret) curl x', '(cd /x && make)', '"sk-live-123"', '']) expect(programOf(none)).toBe('')
+    expect(isSaidCall({ tool: 'Bash', command: 'git status', description: 'Show status' })).toBe(true)
+    expect(isSaidCall({ tool: 'Bash', command: 'git status', description: '  ' })).toBe(false)
+    expect(isSaidCall({ tool: 'Agent', description: 'Find the loader' })).toBe(false)
+    expect(liveDetail('Bash', 'Show status', true)).toBe('Show status')
+    expect(liveDetail('Bash', 'export API_KEY=sk-live-123')).toBe('export')
+    expect(liveDetail('Bash', 'export API_KEY=sk-live-123', false)).toBe('export')
+    expect(liveDetail('Grep', 'sk-live-123')).toBe('')
+    expect(liveDetail('WebSearch', 'acme merger rumour')).toBe('')
+    expect(liveDetail('Read', 'notes.md')).toBe('notes.md')
+    expect(liveDetail('WebFetch', 'example.com')).toBe('example.com')
+    expect(liveDetail('MCP', 'github · get_issue')).toBe('github · get_issue')
+    expect(liveDetail('Edit', undefined)).toBe('')
+    // The Lead and a subagent alike, in `call`, `trail` and `doing`.
+    const secret = 'curl -H "Authorization: Bearer sk-live-123" https://api.test'
+    const agent = row({ phase: 'tool', tool: 'Bash', detail: secret, doing: `Running ${secret}`, trail: [{ tool: 'Bash', detail: secret }] })
+    const lead: MainState = { ...BUSY_LEAD, phase: 'tool', tool: 'Bash', detail: 'export API_KEY=sk-live-123' }
+    const file = liveFileOf({ id: 's1', now: 10_000, every: 2000, project: 'p', rows: [agent], lead })
+    expect(file.lead.call).toEqual({ tool: 'Bash', detail: 'export' })
+    expect(file.agents[0]).toMatchObject({ doing: 'at the terminal', call: { tool: 'Bash', detail: 'curl' }, trail: [{ tool: 'Bash', detail: 'curl' }] })
+    expect(JSON.stringify(file)).not.toMatch(/sk-live|Authorization|api\.test|API_KEY/)
+    // A description the call gave itself is the model's own short line for it: it goes out.
+    const said = liveFileOf({ id: 's1', now: 10_000, every: 2000, project: 'p', rows: [row({ phase: 'tool', tool: 'Bash', detail: 'Fetch the status', isSaid: true })], lead: { ...lead, detail: 'Set the key', isSaid: true } })
+    expect(said.lead.call).toEqual({ tool: 'Bash', detail: 'Set the key' })
+    expect(said.agents[0]?.call).toEqual({ tool: 'Bash', detail: 'Fetch the status' })
+  })
+
+  test('an answer never reaches the file, whatever the list calls the agent afterwards', () => {
+    // turn.complete put the answer's first line in `doing`; then the list said idle, waiting or running again.
+    const answered = row({ status: 'completed', phase: 'done', doing: 'ANSWER-SECRET the key is sk-live-123', answer: 'ANSWER-SECRET in full', endedAt: 5000 })
+    const lead: MainState = { model: '', phase: 'idle' }
+    for (const status of ['idle', 'waiting', 'running', 'pending', 'completed', 'failed', 'killed'] as const) {
+      const relisted = reconcile([answered], [{ id: 'a1', type: 'Explore', description: 'Survey the repo', status } as AgentInfo], 60_000)
+      expect(relisted[0]?.status).toBe(status)
+      const text = JSON.stringify(liveFileOf({ id: 's1', now: 60_000, every: 2000, project: 'p', rows: relisted, lead }))
+      expect(text).not.toMatch(/ANSWER-SECRET|sk-live/)
+    }
   })
 
   test('the file keeps a whole wave of 8 finished agents past the office, and 24 full agents stay under the read limit', () => {
@@ -3319,6 +3538,39 @@ describe('other sessions', () => {
     expect(isPeerEntry(entry({ name: 'notes.txt' }), 's1.json', 2000)).toBe(false)
     expect(isPeerEntry(entry({ name: '.hidden.json' }), 's1.json', 2000)).toBe(false)
   })
+
+  test('a listing entry is deleted only when it is a session file by its name, no link, not this session\'s own, and a day old', () => {
+    const now = 100 * 3_600_000
+    const old = now - 25 * 3_600_000
+    const entry = (fields: Partial<FsEntry>): FsEntry => ({ name: 's2.json', kind: 'file', size: 100, mtimeMs: old, isLink: false, ...fields })
+    expect(isStaleEntry(entry({}), 's1.json', now)).toBe(true)
+    // Whatever it holds: an emptied file of an older version, a huge one.
+    expect(isStaleEntry(entry({ size: 0 }), 's1.json', now)).toBe(true)
+    expect(isStaleEntry(entry({ size: 70 * 1024 }), 's1.json', now)).toBe(true)
+    expect(isStaleEntry(entry({ mtimeMs: now - 23 * 3_600_000 }), 's1.json', now)).toBe(false)
+    expect(isStaleEntry(entry({ name: 's1.json' }), 's1.json', now)).toBe(false)
+    // A link is never followed, nor removed; a folder and any other name are not the radar's.
+    expect(isStaleEntry(entry({ kind: 'other', isLink: true }), 's1.json', now)).toBe(false)
+    expect(isStaleEntry(entry({ isLink: true }), 's1.json', now)).toBe(false)
+    expect(isStaleEntry(entry({ kind: 'dir' }), 's1.json', now)).toBe(false)
+    for (const name of ['notes.txt', '.hidden.json', 's2.json.bak', 's2', '..json', 'a b.json']) expect(isStaleEntry(entry({ name }), 's1.json', now)).toBe(false)
+  })
+
+  test('a heartbeat from the future counts as written now: it holds no floor past the usual 20 s', () => {
+    const now = 10_000_000
+    const tomorrow = peerFile({ id: 's2', now: now + 24 * 3_600_000, project: 'ahead', rows: [row({ startedAt: now })] })
+    const text = JSON.stringify(tomorrow)
+    // Without the reader's clock it reads as written; with it, the beat is the reader's now, a little skew allowed.
+    expect(parseLiveFile(text)?.beat).toBe(now + 24 * 3_600_000)
+    const read = parseLiveFile(text, now)
+    expect(read?.beat).toBe(now + 2000)
+    expect(read?.active).toBe(now + 2000)
+    expect(parseLiveFile(JSON.stringify(peerFile({ id: 's2', now: now + 1500, project: 'ahead' })), now)?.beat).toBe(now + 1500)
+    expect(parseLiveFile(JSON.stringify(peerFile({ id: 's2', now: now - 5000, project: 'ahead' })), now)?.beat).toBe(now - 5000)
+    if (read === undefined) throw new Error('the file did not parse')
+    expect(peerSessionsOf([read], 's1', now + 10_000).map(one => one.id)).toEqual(['s2'])
+    expect(peerSessionsOf([read], 's1', now + 23_000)).toEqual([])
+  })
 })
 
 describe('other sessions, live', () => {
@@ -3533,7 +3785,7 @@ describe('other sessions, live', () => {
     expect(ownFile(world)).toMatchObject({ every: 5000, lead: { phase: 'idle' } })
   })
 
-  test('a new id with no end seen closes the file under the old id', async ($, on) => {
+  test('a new id with no end seen deletes the file under the old id', async ($, on) => {
     const world = engine(on)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await world.clock.settle()
@@ -3541,11 +3793,11 @@ describe('other sessions, live', () => {
     expect(ownFile(world)?.id).toBe('s1')
     world.sessionId = 's5'
     await world.clock.advance(15_000)
-    expect(parseLiveFile(world.disk.get(OWN)?.text ?? '')).toMatchObject({ id: 's1', closed: true, agents: [] })
+    expect(world.disk.has(OWN)).toBe(false)
     expect(parseLiveFile(world.disk.get(`${LIVE}/s5.json`)?.text ?? '')?.id).toBe('s5')
   })
 
-  test('the end closes this session file, keeping only its label and last activity; no beat opens it again; after a /clear the new id beats', async ($, on) => {
+  test('the end deletes this session file; no beat writes it again; after a /clear the new id beats, and its own end deletes that one', async ($, on) => {
     const world = engine(on)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await world.clock.settle()
@@ -3554,29 +3806,60 @@ describe('other sessions, live', () => {
     expect(ownFile(world)?.agents).toHaveLength(1)
     await $.command.run(radarArgs('name Radar Work'))
     await world.clock.advance(1000)
-    const active = ownFile(world)?.active
-    expect(active).toBeGreaterThan(0)
+    expect(ownFile(world)?.label).toBe('Radar Work')
     await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
-    const closed = world.disk.get(OWN)?.text ?? ''
-    expect(parseLiveFile(closed)).toEqual({
-      v: 1,
-      id: 's1',
-      beat: world.clock.now(),
-      every: 5000,
-      project: 'agent-radar',
-      label: 'Radar Work',
-      lead: { phase: 'idle' },
-      agents: [],
-      active,
-      closed: true,
-    })
+    expect(world.disk.has(OWN)).toBe(false)
+    expect(world.fsCalls.at(-1)).toEqual({ op: 'remove', path: OWN })
+    // The process still answers to the ended id for a moment: no beat brings the file back.
+    await world.clock.advance(5000)
+    expect(world.disk.has(OWN)).toBe(false)
     world.sessionId = 's9'
     await world.clock.advance(5000)
-    expect(world.disk.get(OWN)?.text).toBe(closed)
+    expect(world.disk.has(OWN)).toBe(false)
     expect(parseLiveFile(world.disk.get(`${LIVE}/s9.json`)?.text ?? '')?.id).toBe('s9')
     await $.session.end({ reason: 'prompt_input_exit', sessionId: 's9', resume: { id: 's9' } })
     await world.clock.advance(5000)
-    expect(parseLiveFile(world.disk.get(`${LIVE}/s9.json`)?.text ?? '')?.closed).toBe(true)
+    expect(world.disk.has(`${LIVE}/s9.json`)).toBe(false)
+    expect([...world.disk.keys()].filter(path => path.startsWith(`${LIVE}/`))).toEqual([])
+  })
+
+  test('an end before the first beat has no file to delete, and breaks nothing', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 's1', resume: { id: 's1' } })
+    await world.clock.advance(5000)
+    expect(world.disk.has(OWN)).toBe(false)
+    expect(ownWrites(world)).toEqual([])
+  })
+
+  test('a session ended by a /clear and resumed in the same process publishes again', async ($, on) => {
+    const world = engine(on)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await world.clock.advance(1000)
+    expect(ownFile(world)?.id).toBe('s1')
+    // /clear: s1 ends, and the process goes on as s2.
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+    world.sessionId = 's2'
+    await world.clock.advance(5000)
+    expect(world.disk.has(OWN)).toBe(false)
+    expect(parseLiveFile(world.disk.get(`${LIVE}/s2.json`)?.text ?? '')?.id).toBe('s2')
+    // /resume back to s1: s2 ends, and s1 is the current session again.
+    await $.session.end({ reason: 'resume', sessionId: 's2', resume: { id: 's2' } })
+    world.sessionId = 's1'
+    await world.clock.advance(5000)
+    expect(world.disk.has(`${LIVE}/s2.json`)).toBe(false)
+    expect(ownFile(world)?.id).toBe('s1')
+    expect(ownFile(world)?.closed).toBeUndefined()
+    const beat = ownFile(world)?.beat ?? 0
+    await world.clock.advance(5000)
+    expect(ownFile(world)?.beat).toBeGreaterThan(beat)
+    // And back again: each end deletes its own file, and each return publishes.
+    await $.session.end({ reason: 'resume', sessionId: 's1', resume: { id: 's1' } })
+    world.sessionId = 's2'
+    await world.clock.advance(5000)
+    expect(world.disk.has(OWN)).toBe(false)
+    expect(parseLiveFile(world.disk.get(`${LIVE}/s2.json`)?.text ?? '')?.id).toBe('s2')
   })
 
   test('only the live folder is read and only the own file written; no prompt, thinking or answer text goes in; nothing goes out', async ($, on) => {
@@ -3619,13 +3902,21 @@ describe('other sessions, live', () => {
       { tool: 'Bash', command: 'echo ARG-SECRET-5', description: 'ARG-SECRET-6', agentId: 'a1' },
       { tool: 'Read', file_path: '/x/ARG-SECRET-7.ts', agentId: 'a1' },
       { tool: 'Edit', file_path: '/x/ARG-SECRET-8.ts', agentId: 'a1' },
-      { tool: 'Bash', command: 'MAIN-ARG-SECRET-9' },
+      { tool: 'WebSearch', query: 'ARG-SECRET-11', agentId: 'a1' },
+      { tool: 'Bash', command: 'curl -H "Authorization: Bearer ARG-SECRET-12" https://api.test', agentId: 'a1' },
+      { tool: 'Bash', command: 'export TOKEN=MAIN-ARG-SECRET-9' },
     ]) {
       await $.tool.call(call as never)
+      // A beat after each call: each one is the agent's current call in some write.
+      await world.clock.advance(2000)
     }
-    await world.clock.advance(2000)
     await $.turn.complete({ answer: 'ANSWER-SECRET-10', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer', agentId: 'a1' })
     await world.clock.advance(2000)
+    // The list calls the answered agent idle again: its row holds the answer, and the file still does not.
+    world.listed = [{ id: 'a1', type: 'Explore', description: 'Find the config loader', status: 'idle' } as AgentInfo]
+    await world.clock.advance(6000)
+    expect(ownFile(world)?.agents[0]?.status).toBe('idle')
+    world.listed = []
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'Pane', requestId: 'agents', props: PANE })
     const band = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', component: 'AbovePrompt', props: BAND })
     for (const args of ['sessions', 'expand 1', 'collapse', 'name Radar Work', 'sessions off', 'sessions on']) {
@@ -3639,17 +3930,23 @@ describe('other sessions, live', () => {
     expect(forbidden).toEqual([])
     const written = world.fsCalls.filter(call => call.op === 'write').map(call => call.text ?? '')
     expect(written.join('\n')).toContain('Find the config loader')
-    // Calls go in with a short argument (approved for 0.9); prompts, thinking, replies and answers never.
+    // Prompts, thinking, replies and answers never go in; nor a command line, a search pattern or a web query.
     expect(written.join('\n')).not.toMatch(/THINK-SECRET|REPLY-SECRET|PROMPT-SECRET|ANSWER-SECRET/)
-    expect(written.join('\n')).toContain('ARG-SECRET-4')
-    // A file goes in by its base name, never its path.
+    expect(written.join('\n')).not.toMatch(/ARG-SECRET-4|ARG-SECRET-5|MAIN-ARG-SECRET-9|ARG-SECRET-11|ARG-SECRET-12|Authorization/)
+    // A Bash call goes in as its own description, else as its program's name; an edited file by its base name, never its path.
+    expect(written.join('\n')).toContain('ARG-SECRET-6')
+    expect(written.join('\n')).toContain('"call":{"tool":"Bash","detail":"curl"}')
+    expect(written.join('\n')).toContain('ARG-SECRET-8.ts')
     expect(written.join('\n')).not.toContain('/x/')
     expect(world.fsCalls.some(call => call.op === 'list')).toBe(true)
     for (const call of world.fsCalls) {
       if (call.op === 'list') expect(call.path).toBe(LIVE)
-      else if (call.op === 'write') expect(call.path).toBe(OWN)
+      else if (call.op === 'write' || call.op === 'remove') expect(call.path).toBe(OWN)
       else expect(call.path.startsWith(`${LIVE}/`)).toBe(true)
     }
+    // The end deleted this session's file: nothing of it stays on disk.
+    expect(world.fsCalls.at(-1)).toEqual({ op: 'remove', path: OWN })
+    expect(world.disk.has(OWN)).toBe(false)
   })
 
   test('the band shows the other sessions at work and their agents that wait on the person, with a Team button', async ($, on) => {
@@ -3695,6 +3992,33 @@ describe('other sessions, live', () => {
     await world.clock.advance(2000)
     expect(await ui.find({ type: 'Text', text: /^1 of 1 session$/ })).toBeDefined()
     await ui.unmount()
+  })
+
+  test('a session file a day old is deleted by the first look, once; a fresh one, another name and this session\'s own stay', async ($, on) => {
+    const world = engine(on)
+    await world.clock.advance(30 * 3_600_000)
+    const now = world.clock.now()
+    const crashed = JSON.stringify(peerFile({ id: 'dead', now: now - 26 * 3_600_000, project: 'crashed', rows: [row({ description: 'LEFT-BEHIND task', startedAt: 1 })] }))
+    world.disk.set(`${LIVE}/dead.json`, { text: crashed, mtimeMs: now - 26 * 3_600_000 })
+    world.disk.set(`${LIVE}/empty.json`, { text: '', mtimeMs: now - 48 * 3_600_000 })
+    world.disk.set(`${LIVE}/s2.json`, { text: JSON.stringify(peerFile({ id: 's2', now, project: 'alive', rows: [row({ startedAt: now })] })), mtimeMs: now })
+    world.disk.set(`${LIVE}/quiet.json`, { text: JSON.stringify(peerFile({ id: 'quiet', now: now - 23 * 3_600_000, project: 'quiet' })), mtimeMs: now - 23 * 3_600_000 })
+    world.disk.set(`${LIVE}/notes.txt`, { text: 'not the radar\'s', mtimeMs: 0 })
+    world.disk.set(`${LIVE}/.hidden.json`, { text: '{}', mtimeMs: 0 })
+    world.disk.set(`${HOME}/.claude/agent-radar/other.json`, { text: '{}', mtimeMs: 0 })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await world.clock.settle()
+    await world.clock.advance(2000)
+    const removed = (): string[] => world.fsCalls.filter(call => call.op === 'remove').map(call => call.path)
+    expect(removed().sort()).toEqual([`${LIVE}/dead.json`, `${LIVE}/empty.json`])
+    expect([...world.disk.keys()].sort()).toEqual([`${HOME}/.claude/agent-radar/other.json`, `${LIVE}/.hidden.json`, `${LIVE}/notes.txt`, `${LIVE}/quiet.json`, OWN, `${LIVE}/s2.json`].sort())
+    // Never read before it went.
+    expect(world.fsCalls.some(call => call.op === 'read' && call.path === `${LIVE}/dead.json`)).toBe(false)
+    expect((await $.command.run(radarArgs('sessions'))).text).toMatch(/^▸ 1 alive · 1 working · /m)
+    // One that comes back (its session is here again and wrote it) and one that cannot be deleted are left alone from then on.
+    world.disk.set(`${LIVE}/dead.json`, { text: crashed, mtimeMs: now - 26 * 3_600_000 })
+    await world.clock.advance(10_000)
+    expect(removed()).toHaveLength(2)
   })
 
   test('a broken, huge, stale, misnamed or empty file is skipped, and a huge or stale one is never read', async ($, on) => {
@@ -3801,7 +4125,8 @@ describe('other sessions as floors', () => {
     const floor = (await ui.findAll({ type: 'Svg' })).find(one => String(one.props.alt).startsWith('Floor mod-dock, open: '))
     expect(String(floor?.props.source).startsWith('<svg')).toBe(true)
     expect(await ui.find({ type: 'Text', text: /^typing · Edit: Band\.tsx$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^recent: Read Band\.tsx › Grep columnGap › Edit Band\.tsx$/ })).toBeDefined()
+    // The other session's file says which tools ran, with a file's name; never what a Grep searched for.
+    expect(await ui.find({ type: 'Text', text: /^recent: Read Band\.tsx › Grep › Edit Band\.tsx$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^4 tool calls \(Read 2, Edit 1, Grep 1\) · 3 model calls · edited Band\.tsx · read 2 files$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^tokens in 1k · cache read 5k · cache write 300 · out 200$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^waiting for a message$/ })).toBeUndefined()

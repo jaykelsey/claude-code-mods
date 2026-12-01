@@ -2725,16 +2725,17 @@ async function loadRouter($: EngineInterface): Promise<void> {
   }
 }
 
-/** A router change: in this session's state, then its mode and ceiling on disk for the next sessions. */
-async function changeRouter($: EngineInterface, change: Partial<RouterSettings>): Promise<RouterSettings> {
+/** A router change: in this session's state, then, for the mode and the ceiling, on disk for the next sessions. */
+async function changeRouter($: EngineInterface, change: Partial<RouterSettings>): Promise<void> {
   await commitPrefs($, current => withPrefs(current, change))
+  // The learning switch is this session's: it writes nothing.
+  if (change.mode === undefined && change.ceiling === undefined) return
   const now = await read($, prefs)
   try {
     await $.store.set(ROUTER_KEY, { mode: now.mode, ceiling: now.ceiling })
   } catch {
     // It holds for this session anyway.
   }
-  return now
 }
 
 /**
