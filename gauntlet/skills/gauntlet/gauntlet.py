@@ -1594,7 +1594,7 @@ def code_writes(code):
     out = []
     for m in re.finditer(r"""(['"])([^'"\n]+)\1""", code):
         p, after = m.group(2), code[m.end():m.end() + 40]
-        call = re.search(r"([\w.]+)\s*\(([^()]*)$", code[:m.start()])
+        call = re.search(r"([\w.]+)\s*\(([^()]*)$", code[max(0, m.start() - 200):m.start()])
         fn = call.group(1).split(".")[-1] if call else ""
         if (p.startswith(">") or re.match(r"\s*,\s*['\"][wax]b?\+?['\"]", after)
                 or re.match(r"\s*\)\s*\.\s*(?:write\w*|unlink|rename|touch|open\s*\(\s*['\"][wax])", after)
@@ -1702,7 +1702,8 @@ def use_leaks(st, d, job, name, inp, cwd=None):
             deep = cname in ("grep", "egrep", "fgrep") and any(
                 re.match(r"-[A-Za-z]*[rR]|--(?:dereference-)?recursive", a) for a in args)
             kind = "list" if listing else "read"
-            for w in words:
+            # The arguments, and of the words before them (assignments, the command) those that hold a path.
+            for w in [w for w in words[:len(words) - len(args)] if "/" in w] + args:
                 if PLAIN_WORD.fullmatch(w):
                     for p in mentions(w, root):
                         read(p, here, kind, deep=deep)
@@ -1819,7 +1820,11 @@ def run_audit(st, d, act=True):
             job = seg["job"]
             leaks = []
             for name, inp, cwd in seg["uses"]:
-                leaks += use_leaks(st, d, job, name, inp, cwd)
+                try:
+                    leaks += use_leaks(st, d, job, name, inp, cwd)
+                except Exception:      # an input the reader broke on must not stop the run: the careful side
+                    if owner(st, job) is None and str(d.parent) in json.dumps(inp):
+                        leaks.append(("read", OTHER))
             for kind, what in leaks:
                 key = (path.name, job, kind, what)
                 if key not in seen:
