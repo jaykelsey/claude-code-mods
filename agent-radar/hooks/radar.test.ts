@@ -20,6 +20,7 @@ import {
   addTokens,
   applyLesson,
   asOutcomes,
+  asRouter,
   asView,
   DEFAULT_PEER_OPTIONS,
   callDetail,
@@ -30,7 +31,6 @@ import {
   budgetUse,
   chooseRoute,
   downMove,
-  exploreRate,
   historyFrom,
   seedFraction,
   wilsonLower,
@@ -56,11 +56,14 @@ import {
   isArenaTeam,
   isMoving,
   isPeerEntry,
+  isSaidCall,
   isSettling,
+  isStaleEntry,
   isWaiting,
   kindSpendOf,
   lessonsFrom,
   lastActiveOf,
+  liveDetail,
   liveDirOf,
   liveFileName,
   liveFileOf,
@@ -79,6 +82,7 @@ import {
   peerRowsOf,
   peerSessionsOf,
   peerTeamOf,
+  programOf,
   projectName,
   readPath,
   readDifficultyTag,
@@ -95,6 +99,7 @@ import {
   statusGlyph,
   statusLine,
   stepEffort,
+  syncLive,
   teamOf,
   tierOf,
   totalTokens,
@@ -155,9 +160,11 @@ type World = {
   /** What the file system holds, by path. */
   disk: Map<string, { text: string; mtimeMs: number }>
   /** Every `$.fs` call, in order. */
-  fsCalls: { op: 'read' | 'write' | 'list'; path: string; text?: string }[]
+  fsCalls: { op: 'read' | 'write' | 'list' | 'remove'; path: string; text?: string }[]
   /** What `$.session.id()` answers: a test moves it on, as a /clear does. */
   sessionId: string
+  /** How many times the mod asked for `$.agent.list()`: once per timer tick. */
+  listCalls: number
 }
 
 /** The home folder the stand-in engine reports, and the live folder and own file under it. */
@@ -174,7 +181,12 @@ type EngineHooks = {
   isRefusingTools?: boolean
   /** The permission verdict the engine reaches for every call. */
   checkDecision?: 'allow' | 'ask' | 'deny'
-  /** Runs inside the engine's tool call, where its permission prompt would wait. */
+  /**
+   * The person at the permission prompt of an ask: the call waits here, then is allowed. The kit raises
+   * `tool.check` itself for each `$.tool.call`, with the call's id, and an ask nobody answers refuses the call.
+   */
+  whileAsked?: () => Promise<void>
+  /** Runs inside the engine's tool call, once it is allowed. */
   duringToolCall?: (call: { tool: string; tool_use_id?: string }) => Promise<void>
 }
 
@@ -193,6 +205,7 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
     disk: new Map(),
     fsCalls: [],
     sessionId: 's1',
+    listCalls: 0,
   }
   let spawned = 0
   on('agent.spawn', async (_$, e) => {
@@ -208,6 +221,14 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
     return hooks.isRefusingTools === true ? { deny: 'refused' } : { result: 'ok' }
   })
   on('tool.check', () => ({ decision: hooks.checkDecision ?? 'allow' }))
+  const whileAsked = hooks.whileAsked
+  if (whileAsked !== undefined) {
+    on('classic.PermissionRequest', async () => {
+      await whileAsked()
+
+      return { decision: { behavior: 'allow' } }
+    })
+  }
   on('ui.toast', (_$, e) => {
     world.toasts.push(e.text)
 
@@ -229,6 +250,12 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
     if (file === undefined) throw new Error(`ENOENT: ${e.path}`)
 
     return { value: file.text }
+  })
+  on('fs.remove', (_$, e) => {
+    world.fsCalls.push({ op: 'remove', path: e.path })
+    if (!world.disk.delete(e.path)) throw new Error(`ENOENT: ${e.path}`)
+
+    return { value: undefined }
   })
   on('fs.list', (_$, e) => {
     world.fsCalls.push({ op: 'list', path: e.path })
@@ -278,7 +305,11 @@ function engine(on: On, chunks: readonly TurnStepChunk[] = TEXT_STEP, hooks: Eng
       usage: null,
     }
   })
-  on('agent.list', () => ({ value: world.listed }))
+  on('agent.list', () => {
+    world.listCalls += 1
+
+    return { value: world.listed }
+  })
   on('ui.open', (_$, e) => {
     world.opened.push(e)
 
@@ -641,7 +672,8 @@ describe('rows', () => {
     expect(peer[1]?.member).toMatchObject({ role: 'gladiator', label: 'Gladiator D', variant: 3 })
   })
 
-  test('the pane is the colosseum from the first gauntlet agent, through the gaps, until the closing step; then the studio', async ($, on) => {
+  // 71 s of a 160-column terminal office: some 300 frames drawn, which alone can take the default 5 s.
+  test('the pane is the colosseum from the first gauntlet agent, through the gaps, until the closing step; then the studio', { timeoutMs: 30_000 }, async ($, on) => {
     const world = engine(on)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await world.clock.settle()
@@ -2488,13 +2520,7 @@ for (const surface of SURFACES) {
 
     test('a call that waits for approval shows on the card and the band, with one toast, until it settles', async ($, on) => {
       const gate = deferred()
-      const world = engine(on, TEXT_STEP, {
-        checkDecision: 'ask',
-        duringToolCall: async call => {
-          await $.tool.check({ tool: call.tool, input: {}, tool_use_id: call.tool_use_id } as never)
-          await gate.promise
-        },
-      })
+      const world = engine(on, TEXT_STEP, { checkDecision: 'ask', whileAsked: () => gate.promise })
       await $.session.start({ cwd: '/', surface, isInteractive: true })
       await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
       const pending = $.tool.call({ tool: 'Bash', command: 'make clean', tool_use_id: 'tu-9', agentId: 'a1' } as never)
@@ -2517,12 +2543,7 @@ for (const surface of SURFACES) {
     })
 
     test('an ask that settles at once (an auto mode, an allow rule) shows nothing', async ($, on) => {
-      const world = engine(on, TEXT_STEP, {
-        checkDecision: 'ask',
-        duringToolCall: async call => {
-          await $.tool.check({ tool: call.tool, input: {}, tool_use_id: call.tool_use_id } as never)
-        },
-      })
+      const world = engine(on, TEXT_STEP, { checkDecision: 'ask', whileAsked: async () => undefined })
       await $.session.start({ cwd: '/', surface, isInteractive: true })
       await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
       await $.tool.call({ tool: 'Bash', command: 'ls', tool_use_id: 'tu-1', agentId: 'a1' } as never)
@@ -4084,13 +4105,7 @@ describe('the pane\'s type', () => {
 
   test('"N need you" is drawn as a filled red chip', async ($, on) => {
     const gate = deferred()
-    const world = engine(on, TEXT_STEP, {
-      checkDecision: 'ask',
-      duringToolCall: async call => {
-        await $.tool.check({ tool: call.tool, input: {}, tool_use_id: call.tool_use_id } as never)
-        await gate.promise
-      },
-    })
+    const world = engine(on, TEXT_STEP, { checkDecision: 'ask', whileAsked: () => gate.promise })
     await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
     await $.agent.spawn(spawnInput({ ...LOOKUP_ASK }))
     const pending = $.tool.call({ tool: 'Bash', command: 'make clean', tool_use_id: 'tu-9', agentId: 'a1' } as never)
