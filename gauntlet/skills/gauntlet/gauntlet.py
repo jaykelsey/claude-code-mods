@@ -1188,9 +1188,10 @@ def cmd_next(a):
     st, d = load()
     bad = tampered(st)
     if bad and not a.accept_changes:
-        die("these finished files changed after their phase ended: " + ", ".join(rel(st, p) for p in bad)
-            + ". A sub-agent wrote into a file that was not its own: tell the user. To go on with the files "
-            "as they are now: next --accept-changes (the ledger records it).")
+        die("these finished files changed after their phase ended: "
+            + ", ".join(rel(st, p) + ("" if Path(p).exists() else " (deleted)") for p in bad)
+            + ". A sub-agent wrote into, or removed, a file that was not its own: tell the user. To go on with "
+            "the files as they are now: next --accept-changes (the ledger records it).")
     if bad:
         gone = [rel(st, p) for p in bad if not Path(p).exists()]
         st["integrity"].append({"phase": st["phase"], "round": st["round"], "accepted": [rel(st, p) for p in bad],
@@ -2995,7 +2996,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("next")
     s.add_argument("--accept-changes", action="store_true",
-                   help="go on although finished files changed (the ledger records which)")
+                   help="go on although finished files changed or were deleted (the ledger records which)")
     s.set_defaults(fn=cmd_next)
     s = sub.add_parser("give-up", help="write NO OUTPUT for a job that failed twice, and record why")
     s.add_argument("job")
