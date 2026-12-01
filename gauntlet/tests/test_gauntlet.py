@@ -1630,6 +1630,7 @@ def test_lock_without_fcntl():
 # ---------- writes stay inside .gauntlet/ and the ledger folder ----------
 
 def test_writes_stay_inside():
+    import shutil
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out, \
             tempfile.TemporaryDirectory() as log:
         cwd, victim = Path(tmp), Path(out) / "victim.txt"
@@ -1650,8 +1651,7 @@ def test_writes_stay_inside():
         (d / "views" / "r1m1").mkdir()
         (d / "views" / "r1m1" / "X.solution.md").symlink_to(victim)
         refused("next")
-        (d / "views" / "r1m1" / "X.solution.md").unlink()
-        (d / "views" / "r1m1").rmdir()
+        shutil.rmtree(d / "views" / "r1m1")        # with the files the script wrote before it met the symlink
         (d / "views" / "r1m1").symlink_to(out, target_is_directory=True)
         refused("next")
         (d / "views" / "r1m1").unlink()

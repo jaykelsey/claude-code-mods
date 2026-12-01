@@ -3,8 +3,8 @@ name: gauntlet
 description: >-
   Make a few fresh Claude sub-agents compete on one hard task, then attack each other's answers,
   defend and revise, while a blind judge scores each match until one answer is left. Default 4
-  competitors (9 agents started, about 22 sub-agent calls), for general hard tasks:
-  code, analysis, design, writing, SQL and docs. Use
+  competitors (9 agents started and about 22 sub-agent calls; 10 and 23 with an answer to beat),
+  for general hard tasks: code, analysis, design, writing, SQL and docs. Use
   when the user types /gauntlet, says "gauntlet" or "make them compete", or is not satisfied with
   an answer ("bad answer", "try again", "do better") on a task worth the extra tokens.
 argument-hint: "[--agents 2|4|8] [--seed S] [--models mixed|sonnet] <task>"
@@ -34,6 +34,11 @@ this skill" printed at the top of this skill. Runs live in `.gauntlet/<run>/` in
 directory, and every command after `init` finds the run through `.gauntlet/LATEST`. Run every `G`
 command from the same directory.
 
+The script runs one command at a time per run: each `G` command takes the run's lock and the next
+one waits for it. So you may send state-changing commands (`register`, `verdict`, `tokens`) in
+parallel in one message: none loses another's change. A command that waits more than 60 seconds
+stops with an error; run it again.
+
 ## Models: Sonnet and Opus only
 
 By default the competitors are mixed: half on Opus medium and half on Sonnet high, split at random
@@ -61,18 +66,20 @@ that `next` prints has a `model:` and an `effort:` line. Pass them as the Agent 
 | `--models M` | `mixed` (the default: half the competitors Opus medium, half Sonnet high, at random; round 1 is always Opus against Sonnet), `sonnet` (alias `default`: every competitor Sonnet high, as `models.json` says), or the path of a models file. Use `sonnet` only when the user asks for it or to keep the cost down. |
 
 Run `G plan --agents N` (add `--baseline` if there is an answer to beat). It prints the agents
-started, the resumed messages, the total and the models.
+started, the resumed messages, the total and the models. The numbers are for a run where nothing
+goes wrong: a judge re-run and a take-over restart each add one start and one call.
 
 Cost: Opus costs twice as much per token as Sonnet. At medium effort it writes fewer tokens than at
 high, but the real cost of the mixed default is not measured yet: `history` shows the real cost per
 role and model once runs are rated. Say this when the user asks about cost.
 
 - The user asked for it (`/gauntlet`, "gauntlet", "make them compete"): tell them the size in one
-  line, for example "4 competitors, 2 rounds, up to 9 agents started, 22 calls", and start.
+  line, for example "4 competitors, 2 rounds, up to 9 agents started, 22 calls" (with an answer to
+  beat: 10 agents and 23 calls), and start.
 - The skill fired because the user is unhappy and never named it: ask once before spending
   anything. Offer: the gauntlet with 4 (about 22 calls), a duel with 2 (about 10 calls), or an
-  ordinary retry. Wait for the answer.
-- 8 competitors starts 16 agents (about 45 calls, 2.1x the cost of 4). That is the delegate mod's
+  ordinary retry (each has 1 call more with an answer to beat). Wait for the answer.
+- 8 competitors starts 16 agents (about 45 calls, twice the calls of 4). That is the delegate mod's
   cap of 16 agents per turn and 16 of its 25 per session: one 8-run per session. The extras are
   skipped to stay at 16: the swap judge always, and with a baseline the harvest check too (the
   harvest's revision then goes out unjudged, and `winner` says so). A judge that has to run again
@@ -158,9 +165,13 @@ For each `next`:
    ```
 
    The script checks the scores, does the arithmetic and decides the winner. Never fix a score.
-   If it rejects the JSON, give that judge a fresh run. A job has one verdict: `verdict` refuses a
-   second one unless you pass `--rerun "<reason>"`, and the ledger counts every re-run. Re-run a
-   judge only when its reply was broken or it was taken back, never to get another winner.
+   If it rejects the reply (exit code 2 and one line that says why: broken JSON, a missing score,
+   or an exact tie with no valid pick), give that judge a fresh run: a rejected reply changes
+   nothing. A tie on everything is settled by the judge's pick, never by which solution was X; in
+   the harvest check a tie lets the revision out, because it is not worse. A job has one verdict:
+   `verdict` refuses a second one unless you pass `--rerun "<reason>"`, and the ledger counts
+   every re-run. Re-run a judge only when its reply was broken or it was taken back, never to get
+   another winner.
 4. After every Agent or SendMessage result: `G tokens <job id> <n>`, with the token number the
    result reports. That number is the agent's context size at the end of the call, not the tokens
    it used: the ledger keeps it as `context_tokens`. If the result shows no number, skip it. Never
@@ -180,14 +191,22 @@ For each `next`:
    harvest check may be given up the same way. A match judge or the final check that fails twice
    gets a third, fresh run: never decide a match yourself.
 7. `next` also checks the run's integrity before it moves on:
-   - It reads every sub-agent's transcript (read only) and lists what each job read or wrote
-     outside its set: a judge outside its view folder, a gladiator in `state.json`, `verdicts/`,
-     `views/`, another competitor's brief or another competitor's files. A judge whose verdict came
-     from a transcript that read outside its view loses that verdict: `next` lists the judge again.
-     Run it, and tell the user in one line.
-   - It stops when a finished file changed after its phase ended (a sub-agent wrote into a file
-     that was not its own). Tell the user which files. Go on with `G next --accept-changes` only if
-     they say so: the ledger records it.
+   - It reads every sub-agent's transcript (read only) and lists what it sees each job read or
+     write outside its set: a judge outside its view folder, a gladiator in `state.json`,
+     `verdicts/`, `views/`, another competitor's brief or another competitor's files. This audit
+     is best-effort, not a guarantee: it follows the file tools and ordinary shell commands
+     (`cd`, `..`, symlinks, `cp`, `mv`, `sed -i`, one-liners), and a sub-agent that hides a path
+     can still get past it. When it sees a judge read outside its view folder, it takes that
+     verdict back and `next` lists the judge again: run it, and tell the user in one line. A
+     folder listing is recorded but takes no verdict back. Where it cannot follow a judge's
+     command that names the run folder, it counts a read.
+   - It stops when a finished file changed, or was deleted, after its phase ended (a sub-agent
+     wrote into a file that was not its own). Tell the user which files. Go on with
+     `G next --accept-changes` only if they say so: the ledger records it.
+   - Any `G` command stops when a file it is about to write is a symlink, or when
+     `.gauntlet/LATEST` or `state.json` names a path outside the run folder: the script writes
+     only inside `.gauntlet/` and the ledger's folder. A sub-agent may have planted it. Tell the
+     user, and go on once they have removed it.
 
 Phase order: **spawn** (every competitor writes a solution) → each round: **attack** (resume:
 each attacks its opponent) → **defend** (resume: each answers the attacks and revises) →
@@ -201,6 +220,10 @@ solution and checks each REJECT; the revision goes out only if it is not worse; 
 harvest changed nothing, or when no start is left under the cap) → **final** (only with a baseline:
 a blind judge compares the champion's solution with the rejected answer) → DONE.
 
+A revision file never replaces a solution by accident: NO CHANGE counts in any case and with
+markdown or a short sentence around it, and a file with under a quarter of the words of the
+solution it would replace is taken as no revision (`next` says so). The earlier solution stands.
+
 After each round, give the user one line, for example "Round 1 done: 2 of 4 left." Never paste
 pairings, attacks, verdicts or solutions into the chat during the run.
 
@@ -212,7 +235,11 @@ pairings, attacks, verdicts or solutions into the chat during the run.
    the two paths, and do not say or hint which one won. Note their pick (X or Y). If they decline,
    skip it.
 2. Run `G winner`, then `G tokens-from-radar` once more (it catches the last wave), then read the champion's solution at the path it prints. That is the only
-   solution file you read in the whole run. Give the user:
+   solution file you read in the whole run. `winner` opens with the finale, between two lines of
+   `=`: the champion card (letter, strategy card, model and effort, and a title the run earned it:
+   Comeback, Giant-slayer, Flawless, Photo finish, Undefeated or Last one standing) and the last
+   match's scores by rubric criterion. Show that block to the user first, as it is, in a code
+   block. The title is for fun: it is not evidence about a card or a model. Then give the user:
    1. The winning solution, in full.
    2. Why it won: the attacks it survived and any still standing, from `winner`, as a short list.
       Its card in one line, what the harvest changed, and the harvest check's result. If the
@@ -239,7 +266,8 @@ Leave out the options they did not give (`--pick` only after `G blind`). Do not 
 the task's data into the notes. `rate` appends one line to `~/.claude/gauntlet-log/ledger.jsonl`:
 metadata only (cards, models, scores, word counts, attack counts by type, context sizes, real token
 usage by agent and role with a cost estimate at list prices, file hashes, the user's verdict and
-notes), never solution text. A test run, or one the user did not really use, gets `--sample`: it
+notes), never solution text, and no text a judge or a sub-agent wrote (a judge's pick is stored
+only when it is one of the two letters). A test run, or one the user did not really use, gets `--sample`: it
 goes to the ledger with `"sample": true`, and `history` leaves it out (`history --all` shows it). It refuses a run that is already rated. If it
 fails with a permission error, the sandbox blocked the write: run the same `rate` command again
 with the sandbox off.
@@ -247,6 +275,11 @@ with the sandbox off.
 `G history` reads the ledger: the runs, per-lens win rates, Opus against Sonnet in mixed runs,
 real tokens and estimated cost per role and model, length bias, swap-judge agreement and the same-conclusion rate, each
 labelled with the file versions it covers. Run it when the user asks how the gauntlet is doing.
+It ends with the hall of fame: wins and the current win streak per strategy card (lens) and per
+model, the titles earned, and the champions. `G history --fame` prints only that part: offer it
+after `rate` if the user enjoyed the finale. Titles and streaks are worked out from the ledger
+lines each time; the ledger stores none of them. Like the Opus-vs-Sonnet line, the hall of fame
+is not a basis for a model default.
 
 ## Rules for the orchestrator
 
@@ -260,6 +293,6 @@ labelled with the file versions it covers. Run it when the user asks how the gau
 - Sub-agents write only inside the run folder. If one wrote anywhere else, tell the user.
 - If the user says stop, stop. `G next` resumes the run later (resume jobs then need fresh agents
   if the old ids no longer answer).
-- `G audit` prints what the transcripts show for the whole run: leaks, verdicts taken back, and
-  whether each recorded verdict matches the judge's own last message. `rate` puts the same in the
-  ledger.
+- `G audit` prints what the best-effort transcript audit saw for the whole run: leaks, verdicts
+  taken back, and whether each recorded verdict matches the judge's own last message. `rate` puts
+  the same in the ledger. A clean audit means it saw nothing, not that nothing happened.
