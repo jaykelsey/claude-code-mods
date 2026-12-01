@@ -1,6 +1,6 @@
 {
   "name": "context-keeper",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A toast at 60% and 75% of the compaction point asks you to run /compact at the end of the task, while the cache is warm. /keeper shows the context fill. The handoff template lives in CLAUDE.md under \"# Compact Instructions\", because the engine skips installed mods' compaction hooks where an organization manages Claude Code. Reads token counts only. Sends nothing out and stores nothing on disk.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -17,13 +17,13 @@
     "nudgeAtPercent": {
       "type": "number",
       "title": "First toast (percent of the compaction point)",
-      "description": "After an answer, the first toast shows when the context is at this percent of the compaction point.",
+      "description": "After an answer, the first toast shows when the context is at this percent of the compaction point. From 1 to 100.",
       "default": 60
     },
     "nudgeAgainAtPercent": {
       "type": "number",
       "title": "Second toast (percent of the compaction point)",
-      "description": "The second and last toast shows at this percent. The toasts start again when the context drops below the first level, as after a compaction.",
+      "description": "The second and last toast shows at this percent, and never below the first level. Each toast shows once. The toasts start again after a clear drop of the context, under 80% of the first level, as after a compaction.",
       "default": 75
     }
   },

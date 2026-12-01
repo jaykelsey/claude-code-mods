@@ -162,6 +162,38 @@ describe('the toast', () => {
       expect(world.toasts).toHaveLength(2)
     })
 
+    test(`a reading that dips just under a level and comes back does not toast again (${surface})`, async ($, on) => {
+      const world = engine(on)
+      await start($, surface)
+      at(world, 496_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(1)
+      // 59% of the point: under the first level, far above the line where the toasts start again (48%).
+      at(world, 472_000)
+      await turn($)
+      expect(nudgeOf(world).level).toBe(1)
+      at(world, 496_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(1)
+      at(world, 608_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(2)
+      // The same at the second level, and one more dip under the first.
+      for (const tokens of [592_000, 608_000, 472_000, 608_000]) {
+        at(world, tokens)
+        await turn($)
+      }
+      expect(world.toasts).toHaveLength(2)
+      expect(nudgeOf(world).level).toBe(2)
+      // A clear drop, as a compaction makes: under 48% of the point. The toasts start again.
+      at(world, 380_000)
+      await turn($)
+      expect(nudgeOf(world).level).toBe(0)
+      at(world, 496_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(3)
+    })
+
     test(`past the second level at once: one toast, not two (${surface})`, async ($, on) => {
       const world = engine(on)
       await start($, surface)
@@ -236,6 +268,33 @@ describe('the toast', () => {
       at(world, 700_000)
       await turn($)
       expect(world.toasts).toEqual([])
+    })
+
+    test(`a first level under 30% is not held back by the cheap gate (${surface})`, { options: { nudgeAtPercent: 20, nudgeAgainAtPercent: 40 } }, async ($, on) => {
+      const world = engine(on)
+      await start($, surface)
+      // 15% of the point, 12% of the window: under the gate, no breakdown read.
+      at(world, 120_000)
+      await turn($)
+      expect(world.toasts).toEqual([])
+      expect(world.usageArgs).toEqual([undefined])
+      // 21% of the point, 17% of the window.
+      at(world, 170_000)
+      await turn($)
+      expect(world.toasts).toEqual([
+        'context-keeper: context is at 21% of the compaction point. Run /compact at the end of this task, while the cache is warm.',
+      ])
+      // 18% of the point: just under the first level. The level holds, and the reading is not taken for a drop.
+      at(world, 144_000)
+      await turn($)
+      expect(nudgeOf(world).level).toBe(1)
+      at(world, 170_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(1)
+      at(world, 330_000)
+      await turn($)
+      expect(world.toasts).toHaveLength(2)
+      expect(world.toasts[1]).toContain('at 41% of the compaction point')
     })
 
     test(`other levels from settings (${surface})`, { options: { nudgeAtPercent: 50, nudgeAgainAtPercent: 70 } }, async ($, on) => {

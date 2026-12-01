@@ -2,6 +2,8 @@
 //
 // After a main answer, at 60% and again at 75% of the compaction point, a
 // toast asks for /compact at the end of the task. /keeper shows the status.
+// Each toast shows once: they start again after a clear drop of the context
+// (under 80% of the first level), not when a reading dips just under a level.
 //
 // Why so little (engine 2.1.299): where an organization manages Claude Code,
 // the engine skips the `session.compact` and `prompt.*` hooks of a plugin a
@@ -17,7 +19,7 @@ import { atom, read, update } from 'claude-code'
 import type { CommandRunResult, EngineInterface, Register, TurnCompleteReason } from 'claude-code'
 
 import type { KeeperMode } from '../types'
-import { GATE, gateBase, knobsOf, nudgeOf, nudgeStep, nudgeText, optionsOf, parseKeeper, pointOf, settingsOf, statusText } from './keeper'
+import { gateBase, gateOf, knobsOf, nudgeOf, nudgeStep, nudgeText, optionsOf, parseKeeper, pointOf, settingsOf, statusText } from './keeper'
 import type { Knobs, Options } from './keeper'
 
 const settings = atom({ plugin: 'context-keeper', key: 'settings' } as const, {})
@@ -77,7 +79,8 @@ async function afterMainTurn($: EngineInterface, reason: TurnCompleteReason, opt
     const tokens = plain?.context?.tokens
     const window = plain?.context?.window
     if (typeof tokens !== 'number' || !Number.isFinite(tokens) || typeof window !== 'number' || !(window > 0)) return
-    if (tokens / gateBase(window, nudgeOf(await read($, nudge)).lastPoint) < GATE) {
+    // The gate follows the first level, so a level set under 30% is not held back by it.
+    if (tokens / gateBase(window, nudgeOf(await read($, nudge)).lastPoint) < gateOf(knobs.nudgeAt)) {
       await resetLevel($)
 
       return

@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'claude-code/testing'
 
-import { TEMPLATE_NOTE, USAGE, gateBase, knobsOf, nudgeOf, nudgeStep, nudgeText, optionsOf, parseKeeper, pointOf, settingsOf, statusText } from './keeper'
+import { GATE, REARM, TEMPLATE_NOTE, USAGE, gateBase, gateOf, knobsOf, nudgeOf, nudgeStep, nudgeText, optionsOf, parseKeeper, pointOf, settingsOf, statusText } from './keeper'
 
 const SURFACES = ['terminal', 'desktop'] as const
 
@@ -63,9 +63,42 @@ describe('nudgeStep', () => {
       expect(nudgeStep(0, 0.8, 60, 75)).toEqual({ level: 2, fire: true })
     })
 
-    test(`below the first level it resets, at any level (${surface})`, () => {
+    test(`after a clear drop it resets, at any level (${surface})`, () => {
       expect(nudgeStep(2, 0.1, 60, 75)).toEqual({ level: 0, fire: false })
-      expect(nudgeStep(1, 0.59, 60, 75)).toEqual({ level: 0, fire: false })
+      expect(nudgeStep(1, 0.47, 60, 75)).toEqual({ level: 0, fire: false })
+      expect(nudgeStep(2, 0.479, 60, 75)).toEqual({ level: 0, fire: false })
+    })
+
+    test(`just under the first level it holds, so a dip and a return show no second toast (${surface})`, () => {
+      expect(REARM).toBe(0.8)
+      expect(nudgeStep(1, 0.59, 60, 75)).toEqual({ level: 1, fire: false })
+      expect(nudgeStep(1, 0.48, 60, 75)).toEqual({ level: 1, fire: false })
+      expect(nudgeStep(2, 0.59, 60, 75)).toEqual({ level: 2, fire: false })
+      expect(nudgeStep(0, 0.59, 60, 75)).toEqual({ level: 0, fire: false })
+      // Down and up again around each level: one toast per level.
+      let level: 0 | 1 | 2 = 0
+      let fired = 0
+      for (const fill of [0.61, 0.59, 0.61, 0.58, 0.62, 0.76, 0.74, 0.76, 0.59, 0.76]) {
+        const step = nudgeStep(level, fill, 60, 75)
+        level = step.level
+        if (step.fire) fired += 1
+      }
+      expect([level, fired]).toEqual([2, 2])
+    })
+
+    test(`the cheap gate is never above the line where the toasts start again (${surface})`, () => {
+      expect(gateOf(60)).toBe(0.3)
+      expect(gateOf(75)).toBe(0.3)
+      expect(gateOf(37.5)).toBe(0.3)
+      expect(Math.abs(gateOf(20) - 0.16) < 1e-9).toBe(true)
+      expect(Math.abs(gateOf(1) - 0.008) < 1e-9).toBe(true)
+      for (const at of [1, 5, 20, 30, 37, 38, 60, 100]) {
+        expect(gateOf(at) <= GATE).toBe(true)
+        expect(gateOf(at) <= (at / 100) * REARM).toBe(true)
+        // A fill at the first level is past the gate, and a fill under the gate is a clear drop.
+        expect(at / 100 >= gateOf(at)).toBe(true)
+        expect(nudgeStep(2, gateOf(at) - 0.0001, at, at).level).toBe(0)
+      }
     })
 
     test(`the toast names /compact and the fill (${surface})`, () => {
@@ -95,7 +128,7 @@ describe('/keeper', () => {
           'context-keeper',
           'Mode: ask (from settings): a toast asks you to run /compact at 60% and 75% of the compaction point.',
           'Context: 496,000 tokens, 62% of the compaction point (800,000 tokens, the auto-compact threshold).',
-          'Toasts: the first toast showed. They start again when the context drops below 60%, as after a compaction.',
+          'Toasts: the first toast showed. They start again when the context drops below 48% (80% of the first level), as after a compaction.',
           TEMPLATE_NOTE,
         ].join('\n'),
       )

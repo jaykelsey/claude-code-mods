@@ -9,6 +9,23 @@ import type { KeeperMode, KeeperNudge, KeeperSettings } from '../types'
 export const GATE = 0.3
 
 /**
+ * The toasts start again once the fill is under this share of the first level: a clear
+ * drop, as a compaction makes. A reading that dips just under a level and comes back
+ * is not one, and shows no second toast.
+ */
+export const REARM = 0.8
+
+/**
+ * The gate for a first level: GATE, or lower where the first level is low. It is never
+ * above the line where the toasts start again. So a fill at the first level always has
+ * its breakdown read, whatever the level is set to, and a fill under the gate is always
+ * a clear drop.
+ */
+export function gateOf(nudgeAt: number): number {
+  return Math.min(GATE, (nudgeAt / 100) * REARM)
+}
+
+/**
  * Where the handoff template lives now. Where an organization manages Claude
  * Code, the engine skips the `session.compact` and `prompt.*` hooks of a
  * plugin a person installs, so the template cannot ride a hook.
@@ -94,12 +111,15 @@ export function gateBase(window: number, lastPoint: number | undefined): number 
 }
 
 /**
- * One step of the nudge. Below the first level it resets to 0, so the toasts
- * come back after a compaction. Past the second level it goes straight to 2,
- * so one reading never shows two toasts.
+ * One step of the nudge. After a clear drop (under REARM of the first level) it
+ * resets to 0, so the toasts come back after a compaction. Between that line and
+ * the first level it holds: the level neither rises nor resets. Past the second
+ * level it goes straight to 2, so one reading never shows two toasts.
  */
 export function nudgeStep(level: 0 | 1 | 2, fill: number, nudgeAt: number, nudgeAgainAt: number): { level: 0 | 1 | 2; fire: boolean } {
-  if (fill < nudgeAt / 100) return { level: 0, fire: false }
+  const first = nudgeAt / 100
+  if (fill < first * REARM) return { level: 0, fire: false }
+  if (fill < first) return { level, fire: false }
   if (level < 2 && fill >= nudgeAgainAt / 100) return { level: 2, fire: true }
   if (level === 0) return { level: 1, fire: true }
 
@@ -157,7 +177,9 @@ export function statusText(facts: StatusFacts): string {
   } else {
     lines.push('Context: not known yet.')
   }
-  lines.push(`Toasts: ${LEVEL_WORDS[facts.level]}. They start again when the context drops below ${fmt(k.nudgeAt)}%, as after a compaction.`)
+  lines.push(
+    `Toasts: ${LEVEL_WORDS[facts.level]}. They start again when the context drops below ${fmt(k.nudgeAt * REARM)}% (${fmt(REARM * 100)}% of the first level), as after a compaction.`,
+  )
   lines.push(TEMPLATE_NOTE)
 
   return lines.join('\n')
