@@ -22,6 +22,7 @@ import {
   spawnInput,
   start,
   step,
+  teammate,
   turnStart,
   use,
 } from './testkit/world'
@@ -722,6 +723,255 @@ for (const surface of SURFACES) {
         expect(String(world.reached.at(-1)?.['prompt'])).not.toContain('ZZ-UNIQUE')
       })
     })
+
+    // The host raises `turn.start` for a subagent's and a teammate's run too, with its `agentId`.
+    describe('a subagent\'s run inside a main turn', () => {
+      test('its start does not start the main turn\'s count of agents over', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        for (let i = 1; i <= 16; i += 1) {
+          expect(denyOf(await spawn($))).toBeUndefined()
+          await turnStart($, { agentId: `a${i}` })
+        }
+        expect(denyOf(await spawn($))).toMatch(/already started in this turn \(cap 16\)/)
+        expect(countsOf(world).denied.turn).toBe(1)
+      })
+
+      test('its start keeps the read-only run, and the nudge is sent once', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        for (let i = 0; i < 4; i += 1) await readCall($)
+        await turnStart($, { agentId: 'sub' })
+        for (let i = 0; i < 4; i += 1) await readCall($)
+        await step($)
+        expect(appended(world)).toEqual([nudgeText(6)])
+        await turnStart($, { agentId: 'sub' })
+        for (let i = 0; i < 12; i += 1) await readCall($)
+        await step($)
+        expect(appended(world)).toHaveLength(1)
+        const c = countsOf(world)
+        expect([c.triggers, c.nudges]).toEqual([1, 1])
+      })
+
+      test('the main turn is still credited for the agents it started, and for starting them together', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        await spawn($)
+        await turnStart($, { agentId: 'a1' })
+        await world.clock.advance(1000)
+        await spawn($)
+        await turnStart($, { agentId: 'a2' })
+        for (let i = 0; i < 8; i += 1) await readCall($)
+        await complete($)
+        const c = countsOf(world)
+        expect([c.triggers, c.nudges, c.triggersDelegated]).toEqual([1, 0, 1])
+        expect([c.multi, c.multiParallel]).toEqual([1, 1])
+      })
+
+      test('its start does not give the turn three more refusals', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        for (let i = 1; i <= 3; i += 1) {
+          expect(denyOf(await agentCall($, { prompt: `${UNTAGGED}\nPart ${i}.`, description: `part ${i}` }))).toMatch(/not ready/)
+          await turnStart($, { agentId: 'sub' })
+        }
+        expect(denyOf(await agentCall($, { prompt: `${UNTAGGED}\nPart 4.`, description: 'part 4' }))).toBeUndefined()
+        expect(countsOf(world).denied.untagged).toBe(3)
+      })
+
+      test('an agent a subagent starts counts toward the caps, not toward the main turn\'s score', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        for (let i = 0; i < 8; i += 1) await readCall($)
+        await spawn($, { parentAgentId: 'o1' })
+        await spawn($, { parentAgentId: 'o1' })
+        await complete($)
+        const c = countsOf(world)
+        expect(c.spawns).toBe(2)
+        expect([c.triggers, c.triggersDelegated, c.multi]).toEqual([1, 0, 0])
+      })
+    })
+
+    // A resume starts a new process: `$.state` is empty, `startedAt` is the session's first launch, the store is on disk.
+    describe('a resumed session', () => {
+      test('a new process takes the session\'s counts back from the store, and the session cap still holds', async ($, on) => {
+        const world = engine(on)
+        world.startedAt = 41
+        world.store.set('score:41', { ...fillCounts({ key: 41 }), spawns: 25, checked: 3, tag: 3 })
+        await start($)
+        expect([countsOf(world).key, countsOf(world).spawns]).toEqual([41, 25])
+        await turnStart($)
+        expect(denyOf(await spawn($))).toMatch(/in this session \(cap 25\)/)
+        await complete($)
+        const kept = fillCounts(world.store.get('score:41'))
+        expect([kept.spawns, kept.checked, kept.tag, kept.denied.session]).toEqual([25, 3, 3, 1])
+      })
+
+      test('a token total it brings back does not show its toast a second time', async ($, on) => {
+        const world = engine(on)
+        world.listed = [agent('a1')]
+        world.store.set('score:1', { ...fillCounts({ key: 1 }), tokens: 3_000_000 })
+        await start($)
+        await complete($, { agentId: 'a1', usage: use(1000, 0, 0, 0) })
+        expect(world.toasts).toEqual([])
+        await complete($, { agentId: 'a1', usage: use(2_000_000, 0, 0, 0) })
+        expect(world.toasts).toHaveLength(1)
+        expect(world.toasts[0]).toMatch(/5\.0M tokens.*alert/)
+      })
+
+      test('a session that ends keeps its last counts in the store, a /clear does not', async ($, on) => {
+        const world = engine(on)
+        world.startedAt = 41
+        await start($)
+        await turnStart($)
+        await spawn($)
+        await $.session.end({ reason: 'other', sessionId: 's', resume: { id: 's' } } as never)
+        expect(fillCounts(world.store.get('score:41')).spawns).toBe(1)
+        await spawn($)
+        await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } } as never)
+        expect(fillCounts(world.store.get('score:41')).spawns).toBe(1)
+      })
+
+      test('a resume inside the process stores the session it leaves and finds the one it enters', async ($, on) => {
+        const world = engine(on)
+        world.store.set('score:7', { ...fillCounts({ key: 7 }), spawns: 4 })
+        await start($)
+        await turnStart($)
+        await spawn($)
+        await $.session.end({ reason: 'resume', sessionId: 's', resume: { id: 's' } } as never)
+        expect(fillCounts(world.store.get('score:1')).spawns).toBe(1)
+        world.startedAt = 7
+        await turnStart($)
+        expect([countsOf(world).key, countsOf(world).spawns]).toEqual([7, 4])
+        await spawn($)
+        await complete($)
+        expect(fillCounts(world.store.get('score:7')).spawns).toBe(5)
+        expect(fillCounts(world.store.get('score:1')).spawns).toBe(1)
+      })
+
+      test('/delegate reset clears the stored counts too, so a resume does not bring them back', async ($, on) => {
+        const world = engine(on)
+        world.startedAt = 41
+        await start($)
+        await turnStart($)
+        await spawn($)
+        await complete($)
+        expect(world.store.has('score:41')).toBe(true)
+        await cmd($, 'reset')
+        expect(world.store.has('score:41')).toBe(false)
+        expect(countsOf(world).spawns).toBe(0)
+      })
+
+      test('a store that cannot be read does not stop the session from getting its key', async ($, on) => {
+        const world = engine(on)
+        world.startedAt = 41
+        world.storeFails = true
+        await start($)
+        expect(countsOf(world).key).toBe(41)
+      })
+    })
+
+    describe('who counts as a subagent', () => {
+      test('forks, teammates and workflow agents that run do not use up the cap of running agents', { options: { maxLive: 2 } }, async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await turnStart($)
+        // Two workflow agents start: the engine answers a1 and a2.
+        await spawn($, { workflow: { runId: 'wf_1', agentIndex: 1 } })
+        await spawn($, { workflow: { runId: 'wf_1', agentIndex: 2 } })
+        world.listed = [agent('a1'), agent('a2'), agent('f1', { type: 'fork' }), agent('f2', { type: 'fork' }), teammate('t1'), teammate('t2')]
+        expect(denyOf(await spawn($))).toBeUndefined()
+        expect(countsOf(world).denied.live).toBe(0)
+        expect((await cmd($, 'status')).text).toContain('running now 0')
+        world.listed = [...world.listed, agent('r1'), agent('r2')]
+        expect(denyOf(await spawn($))).toMatch(/2 agents are already running/)
+        expect((await cmd($, 'status')).text).toContain('running now 2')
+      })
+
+      test('the token total counts the model\'s subagents only: no fork, teammate, workflow agent or loop the list does not name', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await spawn($, { workflow: { runId: 'wf_1', agentIndex: 1 } })
+        world.listed = [agent('a1'), agent('s1'), agent('f1', { type: 'fork' }), teammate('t1')]
+        for (const agentId of ['a1', 'f1', 't1', 'ghost']) await complete($, { agentId, usage: use(3_000_000, 0, 0, 0) })
+        expect(countsOf(world).tokens).toBe(0)
+        expect(world.toasts).toEqual([])
+        await complete($, { agentId: 's1', usage: use(1000, 500, 900_000, 2000) })
+        expect(countsOf(world).tokens).toBe(3500)
+      })
+
+      test('a teammate or a workflow agent that ends a turn with no text is not an empty answer', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        await spawn($, { workflow: { runId: 'wf_1', agentIndex: 1 } })
+        world.listed = [agent('a1'), teammate('t1')]
+        await complete($, { agentId: 'a1', answer: '' })
+        await complete($, { agentId: 't1', answer: '' })
+        expect(countsOf(world).empty).toBe(0)
+        await step($)
+        expect(appended(world)).toEqual([])
+      })
+
+      test('a turn that an error or a refusal ended is not an empty answer', async ($, on) => {
+        const world = engine(on)
+        world.listed = [agent('a1')]
+        await start($)
+        await complete($, { agentId: 'a1', answer: '', reason: 'error' })
+        await complete($, { agentId: 'a1', answer: '', reason: 'refusal', refusal: { category: null, explanation: null } })
+        expect(countsOf(world).empty).toBe(0)
+        await step($)
+        expect(appended(world)).toEqual([])
+        await complete($, { agentId: 'a1', answer: '' })
+        expect(countsOf(world).empty).toBe(1)
+      })
+    })
+
+    describe('the same brief, the same task', () => {
+      test('a retry that only rewords the description goes through', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        expect(denyOf(await agentCall($, { prompt: UNTAGGED, description: 'List auth exports' }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: UNTAGGED, description: 'Enumerate the exports of auth' }))).toBeUndefined()
+        const c = countsOf(world)
+        expect([c.checked, c.denied.untagged]).toEqual([1, 1])
+      })
+
+      test('another brief under a description that was refused before is still checked', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        expect(denyOf(await agentCall($, { prompt: 'Look around.', description: 'Explore code' }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: 'Look around.', description: 'Explore code' }))).toBeUndefined()
+        await turnStart($)
+        expect(denyOf(await agentCall($, { prompt: 'Have a look at the other thing.', description: 'Explore code' }))).toMatch(/not ready/)
+        expect(countsOf(world).denied.vague).toBe(2)
+      })
+
+      test('a task is refused twice at most, however its brief is reworded', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        expect(denyOf(await agentCall($, { prompt: 'Look around.', description: 'Explore code' }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: 'Look around again.', description: 'Explore code' }))).toMatch(/not ready/)
+        expect(denyOf(await agentCall($, { prompt: 'Look around once more.', description: 'Explore code' }))).toBeUndefined()
+        expect(String(world.reached.at(-1)?.['prompt'])).toContain(MARK)
+        const c = countsOf(world)
+        expect([c.checked, c.denied.vague, c.footers]).toEqual([1, 2, 1])
+        expect(world.state['seen']).toHaveLength(2)
+      })
+
+      test('a short brief that names a file and a symbol is not vague', async ($, on) => {
+        const world = engine(on)
+        await start($)
+        const out = await agentCall($, { prompt: '[difficulty: lookup] Find where parseConfig is defined in src/main.go and list its callers' })
+        expect(denyOf(out)).toBeUndefined()
+        expect(countsOf(world).denied.vague).toBe(0)
+        expect(denyOf(await agentCall($, { prompt: '[difficulty: lookup] look into the bug', description: 'bug' }))).toMatch(/not ready/)
+      })
+    })
   })
 }
 
@@ -790,9 +1040,173 @@ describe('the options', () => {
 
   test('warning limits of 0 are off', { options: { warnTokens: 0, alertTokens: 0, warnWindow: 0, alertWindow: 0 } }, async ($, on) => {
     const world = engine(on)
+    world.listed = [agent('a1')]
     await start($)
     await complete($, { agentId: 'a1', usage: use(90_000_000, 0, 0, 0) })
     await measure($, 99)
+    expect(countsOf(world).tokens).toBe(90_000_000)
     expect(world.toasts).toEqual([])
+  })
+
+  test('a cap below 0 is off, as 0 is', { options: { maxLive: -1, maxTurn: -1, maxSession: -1 } }, async ($, on) => {
+    const world = engine(on)
+    world.listed = Array.from({ length: 40 }, (_, i) => agent(`r${i}`))
+    await start($)
+    await turnStart($)
+    for (let i = 0; i < 30; i += 1) expect(denyOf(await spawn($))).toBeUndefined()
+    expect((await cmd($, 'status')).text).toContain('Caps: off at once, off a turn, off a session')
+  })
+})
+
+/** The policy section and the Agent tool note, as the model is sent them under the test's options. */
+async function texts($: Parameters<typeof start>[0]): Promise<{ policy: string; note: string }> {
+  const out = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] } as never)
+  const agentTool = await $.tool.describe({ tool: 'Agent', description: 'Launch a new agent.', provider: { plugin: 'engine', tier: 'core' } } as never)
+
+  return { policy: out.sections.find(section => section.id === POLICY_SECTION_ID)?.text ?? '', note: agentTool.description }
+}
+
+describe('the texts follow the options', () => {
+  test('with the defaults the policy names the caps the mod holds', async ($, on) => {
+    engine(on)
+    const { policy } = await texts($)
+    expect(policy).toContain('two to four in a single message')
+    expect(policy).toContain('Never run more than 8 at once.')
+    expect(policy).toContain('Start at most 16 in one turn and 25 in one session.')
+    expect(policy).not.toMatch(/\bsix\b/)
+  })
+
+  test('a lower cap lowers every number the policy and the nudge give', { options: { maxLive: 3, nudgeRun: 2 } }, async ($, on) => {
+    const world = engine(on)
+    const { policy } = await texts($)
+    expect(policy).toContain('two to three in a single message. Use waves of at most three. Never run more than 3 at once.')
+    expect(policy).not.toMatch(/\b(?:four|five|six)\b/)
+    await start($)
+    await turnStart($)
+    await readCall($)
+    await readCall($)
+    await step($)
+    expect(appended(world)[0]).toContain('send two to three Agent calls in one message')
+  })
+
+  test('caps that are off are not named', { options: { maxLive: 0, maxTurn: 0, maxSession: 0 } }, async ($, on) => {
+    engine(on)
+    const { policy } = await texts($)
+    expect(policy).toContain('two to four in a single message. Use waves of at most five. Agents must not start agents.')
+    expect(policy).not.toMatch(/Never run more|Start at most/)
+  })
+
+  test('requireTag off: no text asks for the tag', { options: { requireTag: false, nudgeRun: 2 } }, async ($, on) => {
+    const world = engine(on)
+    const { policy, note } = await texts($)
+    expect(`${policy}\n${note}`).not.toMatch(/difficulty|need no tag/)
+    expect(policy).toContain('Every Agent brief states the goal')
+    await start($)
+    await turnStart($)
+    expect(denyOf(await agentCall($, { prompt: 'Look around.' }))).not.toMatch(/difficulty/)
+    await readCall($)
+    await readCall($)
+    await step($)
+    expect(appended(world)).toHaveLength(1)
+    expect(appended(world)[0]).not.toMatch(/difficulty/)
+  })
+
+  test('normalise off: nothing checks the tag, so no text asks for it', { options: { normalise: false } }, async ($, on) => {
+    engine(on)
+    const { policy, note } = await texts($)
+    expect(`${policy}\n${note}`).not.toMatch(/difficulty/)
+    expect(note).toContain('State the goal, the scope, a done-when line and a return format.')
+  })
+
+  test('blockNested off: the policy does not say that agents must not start agents', { options: { blockNested: false } }, async ($, on) => {
+    engine(on)
+    expect((await texts($)).policy).not.toContain('Agents must not start agents.')
+  })
+
+  test('the note on the Agent tool is added once under any options', { options: { requireTag: false } }, async ($, on) => {
+    engine(on)
+    const { note } = await texts($)
+    const again = await $.tool.describe({ tool: 'Agent', description: note, provider: { plugin: 'engine', tier: 'core' } } as never)
+    expect(again.description).toBe(note)
+  })
+})
+
+describe('a Bash command that only reads', () => {
+  test('a read that sends its errors nowhere, or has > inside quotes, keeps the run going', async ($, on) => {
+    const world = engine(on)
+    await start($)
+    await turnStart($)
+    for (const command of ['ls src 2>/dev/null', 'grep -rn "a>b" src', 'cat a.ts 2>&1 | head -3', "rg 'x -> y' . 2> /dev/null", 'git log --oneline | sort | uniq -c', 'find . -name "*.ts" 2>/dev/null | wc -l']) {
+      await bashCall($, command)
+    }
+    await step($)
+    expect(appended(world)).toEqual([nudgeText(6)])
+  })
+
+  test('a read followed by another command ends the run', async ($, on) => {
+    const world = engine(on)
+    await start($)
+    await turnStart($)
+    for (let i = 0; i < 5; i += 1) await readCall($)
+    await bashCall($, 'cat package.json && npm publish')
+    for (let i = 0; i < 5; i += 1) await readCall($)
+    await step($)
+    expect(appended(world)).toEqual([])
+    expect(countsOf(world).triggers).toBe(0)
+  })
+})
+
+describe('the stored sessions and the rank', () => {
+  test('/delegate score all covers the newest 30 sessions, this one among them', async ($, on) => {
+    const world = engine(on)
+    for (let i = 1; i <= 30; i += 1) world.store.set(`score:${i}`, { ...fillCounts({ key: i }), checked: 1, tag: 1 })
+    world.startedAt = 100
+    await start($)
+    await agentCall($)
+    expect((await cmd($, 'score all')).text).toContain('all 30 stored sessions')
+    expect((await cmd($, 'score all')).text).toMatch(/judged briefs 30\./)
+    await turnStart($)
+    await complete($)
+    const keys = [...world.store.keys()].filter(k => k.startsWith('score:'))
+    expect(keys).toHaveLength(30)
+    expect(keys).toContain('score:100')
+    expect(keys).not.toContain('score:1')
+  })
+
+  test('a /clear that makes one more session does not leave 31 in the store', async ($, on) => {
+    const world = engine(on)
+    for (let i = 1; i <= 29; i += 1) world.store.set(`score:${i}`, fillCounts({ key: i }))
+    world.startedAt = 100
+    await start($)
+    await turnStart($)
+    await complete($)
+    await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } } as never)
+    world.startedAt = 200
+    await turnStart($)
+    await complete($)
+    const keys = [...world.store.keys()].filter(k => k.startsWith('score:'))
+    expect(keys).toHaveLength(30)
+    expect(keys).toContain('score:200')
+    expect(keys).not.toContain('score:1')
+  })
+
+  test('the score names the rank and the streak over the stored sessions', async ($, on) => {
+    const world = engine(on)
+    const good = { checked: 4, tag: 4, scope: 4, done: 4, ret: 4, nospawn: 4 }
+    world.store.set('score:5', { ...fillCounts({ key: 5 }), checked: 4 })
+    world.store.set('score:6', { ...fillCounts({ key: 6 }), ...good })
+    world.store.set('score:7', { ...fillCounts({ key: 7 }), ...good })
+    world.store.set('score:8', fillCounts({ key: 8 }))
+    world.startedAt = 9
+    await start($)
+    expect((await cmd($, 'score')).text).toContain('Rank: none yet, streak 2')
+    await agentCall($)
+    const mine = (await cmd($, 'score')).text ?? ''
+    expect(mine).toContain('this session: 100/100')
+    expect(mine).toContain('Rank: Showrunner (the top rank), streak 3')
+    expect((await cmd($, 'score all')).text).toMatch(/Rank: [A-Z][A-Za-z ]+ \(.*\), streak 3/)
+    expect((await cmd($, 'status')).text).toContain('streak 3')
+    await agentCall($, { prompt: 'Look around.', description: 'vague' })
+    expect((await cmd($, 'score')).text).toContain('streak 0')
   })
 })
