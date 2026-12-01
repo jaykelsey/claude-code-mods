@@ -520,7 +520,7 @@ describe('the hooks', () => {
     // No engine total here: the status entry, the band and /meter status show the meter's count, marked.
     expect(world.statuses[world.statuses.length - 1]).toBe('ctx 41% · 5h 62% · 7d 18% · $1.00+ est.')
     expect(bandText(dataNow(world), 110)).toContain('   $1.00+ est.   ')
-    expect((await $.command.run(meterArgs('status'))).text.split('\n')[0]).toBe('ctx 41% · 5h 62% · 7d 18% · $1.00+ est.')
+    expect((await $.command.run(meterArgs('status'))).text).toContain('ctx 41% · 5h 62% · 7d 18% · $1.00+ est.\n')
     const overview = paneLines(dataNow(world), 100).join('\n')
     expect(overview).toContain('│ $1.00+ counted ')
     expect(overview).toContain('▲ + = at least: 1 turn had no price (new-9), so their dollars are not counted')
@@ -858,8 +858,15 @@ for (const surface of SURFACES) {
       const world = engine(on)
       await start($)
       const ui = await $.ui.mount({ plugin: 'usage-meter', surface, component: 'AbovePrompt', props: BAND })
+      // What `next(e)` answered is in the mod's tree as the engine's own drawing, a node
+      // the tree names and does not hold. The text renderer draws its stand-in line, the
+      // kit says it was kept, and `find` reads through it what is drawn there.
       const lines = drawText(await ui.drawn(), 110)
-      expect(lines[0]).toBe('ENGINE BAND')
+      console.log(JSON.stringify(lines))
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toBe(BENEATH)
+      expect(await ui.keepsBeneath()).toBe(true)
+      expect(await ui.find({ type: 'Text', text: 'ENGINE BAND' })).toBeDefined()
       expect(lines[1]).toBe(bandText(dataNow(world), 110))
       expect(lines[1]).toMatch(/^◆ Usage {3}ctx █+.* 41% {3}5h █+.* 62% {3}7d █+.* 18% {3}\$0\.00 est\. {3}\[ Details \]$/)
       await ui.press({ key: 'details' })

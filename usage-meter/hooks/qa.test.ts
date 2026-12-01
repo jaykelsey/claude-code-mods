@@ -18,6 +18,8 @@ import {
   checkLedger,
   emptyLedger,
   emptyLive,
+  endTurn,
+  isEnded,
   noteMissing,
   recordTurn,
   settle,
@@ -68,6 +70,8 @@ const MODELS = [
   'claude-haiku-4-5-20251001',
   'claude-fable-5-1',
   'claude-fable-5[1m]',
+  'claude-fable-5-2',
+  'us.anthropic.claude-haiku-5-5-v1:0',
   'claude-unknown-9',
   'weird model id',
 ]
@@ -99,10 +103,15 @@ function audit(ledger: Ledger, step: string): void {
   for (const field of ['i', 'o', 'r', 'w', 'n', 'np'] as const) {
     expect(buckets[field], `${field} buckets against models at ${step}`).toBe(models[field])
   }
+  // One-hour writes add up too, and are never more than all the writes.
+  expect(buckets.w1 ?? 0, `w1 buckets against models at ${step}`).toBe(models.w1 ?? 0)
+  expect((models.w1 ?? 0) <= models.w, `w1 within w at ${step}`).toBe(true)
   expect(Math.abs(buckets.usd - models.usd) <= 1e-9 * Math.max(1, Math.abs(models.usd)), `usd buckets against models at ${step}`).toBe(true)
-  // The agent table stays small unless agents are still running.
-  const ended = rows.filter(row => row.status === 'completed' || row.status === 'failed' || row.status === 'killed')
+  // The agent table stays small unless agents are still running. An agent that left the list counts as ended.
+  const ended = rows.filter(row => isEnded(row.status))
   expect(rows.length <= MAX_AGENTS || ended.length === 0, `agent table size at ${step}`).toBe(true)
+  // A row is marked as missing from the list only while it has not ended.
+  for (const row of rows) expect(row.gone === undefined || !isEnded(row.status), `gone on an ended row at ${step}`).toBe(true)
   // The tree lists each agent once and rolls up the whole cost.
   const seen: string[] = []
   const visit = (node: ReturnType<typeof buildTree>): void => {
@@ -154,13 +163,19 @@ describe('random event streams keep the ledger sound', () => {
       for (let step = 0; step < 250; step += 1) {
         now += Math.floor(rand() * 90_000)
         const roll = rand()
-        const usage = {
+        const counts = {
           input_tokens: Math.floor(rand() * 5000),
           output_tokens: Math.floor(rand() * 3000),
           cache_read_input_tokens: Math.floor(rand() * 200_000),
           cache_creation_input_tokens: Math.floor(rand() * 50_000),
           model: pick(MODELS),
         }
+        // About a third of the turns split their cache writes by lifetime, as the API does when a write names one.
+        const hour = Math.floor(counts.cache_creation_input_tokens / 3)
+        const usage =
+          counts.output_tokens % 3 === 0
+            ? { ...counts, ephemeral_1h_input_tokens: hour, ephemeral_5m_input_tokens: counts.cache_creation_input_tokens - hour }
+            : counts
         if (roll < 0.3) {
           ledger = recordTurn(ledger, { usage, now })
         } else if (roll < 0.7) {
@@ -186,7 +201,8 @@ describe('random event streams keep the ledger sound', () => {
         } else if (roll < 0.92) {
           ledger = noteMissing(ledger, pick(['aborted', 'error', 'refusal']))
         } else {
-          ledger = settle(ledger, 1 + Math.floor(rand() * 3), rand() < 0.8 ? rand() * 50 : undefined, rand() < 0.5)
+          ledger = settle(ledger, 1 + Math.floor(rand() * 3), rand() < 0.8 ? rand() * 50 : undefined)
+          if (rand() < 0.5) ledger = endTurn(ledger)
         }
         audit(ledger, `seed ${seed} step ${step}`)
         if (step % 25 === 0) {
@@ -468,13 +484,14 @@ describe('sessions through the hooks', () => {
     world.listed = [agent('a1')]
     await start($)
     const unpriced = await complete($, { usage: use(10, 20, 0, 0, 'claude-never-heard-9') })
-    expect(unpriced.text).toBe('↳ turn not priced · $0.00 session (est.) · 20 out · 0% cached')
+    // From here on the session holds a turn with no price: its total reads "at least".
+    expect(unpriced.text).toBe('↳ turn not priced · $0.00+ session (est.) · 20 out · 0% cached')
     const aborted = await complete($, { usage: undefined, reason: 'aborted' })
     expect(aborted.text).toBe('ANSWER')
     await complete($, { agentId: 'a1', usage: use(0, 100_000, 0, 0) })
     const withAgents = await complete($, { usage: use(0, 1000, 0, 0) })
     // 100,000 output tokens on Opus 5.5 at $20 per million is $2.00; the main turn is $0.02.
-    expect(withAgents.text).toBe('↳ $0.02 turn + $2.00 agents · $2.02 session (est.) · 1.0k out')
+    expect(withAgents.text).toBe('↳ $0.02 turn + $2.00 agents · $2.02+ session (est.) · 1.0k out')
     const next = await measure($)
     void next
     const after = await complete($, { usage: use(0, 1000, 0, 0) })
@@ -497,7 +514,7 @@ describe('sessions through the hooks', () => {
     engine(on)
     await start($)
     for (const surface of SURFACES) {
-      const base = { hasSurvey: false, isWorking: false, maxRows: 6, scroll: { offset: 0, bodyRows: 5 }, view: {} }
+      const base = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 6, scroll: { offset: 0, bodyRows: 5 }, view: {} }
       // ◆ Usage, ctx with a 6-cell bar, 5h with a bar, the cost and the button, 3 cells apart: 67 cells.
       const fits = await $.ui.mount({ plugin: 'usage-meter', surface, component: 'AbovePrompt', props: { ...base, bodyColumns: 67 } })
       expect(drawText(await fits.drawn(), 67)[1]).toMatch(/^◆ Usage {3}ctx █.* 30% {3}5h █.* 20% {3}\$0\.00 est\. {3}\[ Details \]$/)
