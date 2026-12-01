@@ -159,8 +159,156 @@ describe('Ask Claude', () => {
     await ui.press({ key: row! })
     await ui.press({ key: 'st-ask' })
     expect(calls.submits).toHaveLength(1)
-    expect(calls.submits[0].text).toMatch(/^Atlas task k\d+: Validate the holdout\n/)
+    // It goes as your prompt, and says it is a suggestion you accepted, not words you typed.
+    expect(calls.submits[0].text).toMatch(/^Atlas task k\d+ \(a suggestion the user accepted\): Validate the holdout\n/)
     expect(await drawn(ui)).toContain('queued for Claude')
+    // The turn it starts is still followed as that task.
+    await turn($, 't2', calls.submits[0].text)
+    const text = await drawn(ui)
+    expect(text).toContain('with Claude')
+    expect(text).toContain('Atlas task: Validate the holdout')
+    await ui.unmount()
+  })
+})
+
+describe('suggestions say what they are', () => {
+  const LONG_TASK = 'Validate the holdout set against the March cohort and write every difference into docs/holdout-notes.md'
+  const LONG_GOAL = 'Ship the EU usage report with per-market regressions, a validated holdout, and a one-page summary the finance team can read without help'
+  const summary = JSON.stringify({ title: 'T', goal: LONG_GOAL, now: null, outstanding: [LONG_TASK], threads: [] })
+  const ready = async ($: any, on: any) => {
+    const h = host(on, { summary: [summary] })
+    await start($, h.clock)
+    await turn($, 't1', 'Report usage for EU')
+    await reply($, 't1', 'Started.')
+    await h.clock.advance(3_000)
+    await h.clock.settle()
+    return h
+  }
+
+  for (const surface of SURFACES) {
+    test(`the whole text of a suggestion and of the automatic goal shows before the buttons that send or pin it (${surface})`, { timeoutMs: 30_000 }, async ($, on) => {
+      await ready($, on)
+      const ui = await mount($, surface)
+      let text = await drawn(ui)
+      // The rows are one line each, cut to the pane; the goal is cut too, so it is written out whole beneath.
+      expect(text).not.toContain(LONG_TASK)
+      expect(text).toContain(LONG_GOAL)
+      expect(text.indexOf(LONG_GOAL)).toBeLessThan(text.indexOf('"goal-pin"'))
+      const row = (await keys(ui)).find(k => k.startsWith('st-') && k.endsWith('-b'))
+      await ui.press({ key: row! })
+      text = await drawn(ui)
+      expect(text).toContain(LONG_TASK)
+      expect(text.indexOf(LONG_TASK)).toBeLessThan(text.indexOf('"st-add"'))
+      expect(text.indexOf(LONG_TASK)).toBeLessThan(text.indexOf('"st-ask"'))
+      await ui.unmount()
+    })
+  }
+
+  test('a long task of your own shows whole when you open it, before Ask Claude', { timeoutMs: 20_000 }, async ($, on) => {
+    const { clock } = host(on)
+    await start($, clock)
+    await run($, `task ${LONG_TASK}`)
+    const ui = await mount($, 'terminal')
+    expect(await drawn(ui)).not.toContain(LONG_TASK)
+    await ui.press({ key: 'task-k1-b' })
+    const text = await drawn(ui)
+    expect(text).toContain(LONG_TASK)
+    expect(text.indexOf(LONG_TASK)).toBeLessThan(text.indexOf('"task-k1-ask"'))
+    await ui.unmount()
+  })
+
+  test('a suggestion you add, and an automatic goal you pin, ride along marked as accepted, not as set by you', { timeoutMs: 30_000 }, async ($, on) => {
+    await ready($, on)
+    await run($, 'task Email the finance team')
+    const ui = await mount($, 'desktop')
+    const row = (await keys(ui)).find(k => k.startsWith('st-') && k.endsWith('-b'))
+    await ui.press({ key: row! })
+    await ui.press({ key: 'st-add' })
+    let sent = await typed($, 'go on')
+    expect(sent.context).toEqual([
+      `Conversation Atlas, set or accepted by the user for this session: open tasks [k1] "Email the finance team"; [k2] "${LONG_TASK}" (a suggestion the user accepted). When you finish one of these tasks, end your reply with the line "Atlas: done <id>".`,
+    ])
+    await ui.press({ key: 'goal-pin' })
+    sent = await typed($, 'and on')
+    expect(sent.context?.[0]).toContain(`goal "${LONG_GOAL}" (a suggestion the user accepted). open tasks [k1] "Email the finance team"; [k2]`)
+    // The task opened from its row says where it came from.
+    await ui.press({ key: 'task-k2-b' })
+    expect(await drawn(ui)).toContain('a suggestion you accepted')
+    // A goal you type yourself is yours again.
+    await run($, 'goal Ship the report')
+    await run($, 'drop 2')
+    sent = await typed($, 'and on')
+    expect(sent.context).toEqual(['Conversation Atlas, set by the user for this session: goal "Ship the report". open tasks [k1] "Email the finance team". When you finish one of these tasks, end your reply with the line "Atlas: done <id>".'])
+    await ui.unmount()
+  })
+
+  test('pinning the goal read from your own first request keeps it yours', { timeoutMs: 20_000 }, async ($, on) => {
+    const { clock } = host(on)
+    await start($, clock)
+    await turn($, 't1', 'Build the usage report for EU markets')
+    const ui = await mount($, 'desktop')
+    await ui.press({ key: 'goal-pin' })
+    await ui.unmount()
+    expect((await typed($, 'go')).context).toEqual(['Conversation Atlas, set by the user for this session: goal "Build the usage report for EU markets".'])
+  })
+})
+
+describe('tasks in any script', () => {
+  test('two tasks in Japanese, Russian or symbols are two tasks; a repeat says it is already there', { timeoutMs: 20_000 }, async ($, on) => {
+    const { clock } = host(on)
+    await start($, clock)
+    expect(await run($, 'task ホールドアウトのレポートを書く')).toBe('Task added: ホールドアウトのレポートを書く')
+    expect(await run($, 'task ダッシュボードを修正する')).toBe('Task added: ダッシュボードを修正する')
+    expect(await run($, 'task Написать отчёт')).toBe('Task added: Написать отчёт')
+    expect(await run($, 'task Починить тесты')).toBe('Task added: Починить тесты')
+    expect(await run($, 'task ???')).toBe('Task added: ???')
+    expect(await run($, 'task !!!')).toBe('Task added: !!!')
+    const listed = await run($, 'tasks')
+    for (const text of ['ホールドアウトのレポートを書く', 'ダッシュボードを修正する', 'Написать отчёт', 'Починить тесты', '???', '!!!']) expect(listed).toContain(text)
+    expect(await run($, 'task ダッシュボードを修正する')).toBe('Already on your list: ダッシュボードを修正する')
+    expect(await run($, 'task написать ОТЧЁТ!')).toBe('Already on your list: Написать отчёт')
+    expect(await run($, 'task Write the report')).toBe('Task added: Write the report')
+    expect(await run($, 'task write the report.')).toBe('Already on your list: Write the report')
+    expect((await run($, 'tasks')).split('\n')).toHaveLength(8)
+    for (const surface of SURFACES) {
+      const ui = await mount($, surface)
+      expect(await drawn(ui)).toContain('7 open · 0 done')
+      await ui.unmount()
+    }
+  })
+
+  test('suggestions in Japanese: each opens by itself, Ask Claude sends that one, and a dismissed one stays away', { timeoutMs: 30_000 }, async ($, on) => {
+    const summary = JSON.stringify({ title: 'T', goal: null, now: null, outstanding: ['検証データを確認する', '結果を表にまとめる'], threads: ['週次と月次のどちらにするか'] })
+    const { clock, calls } = host(on, { summary: [summary, summary] })
+    await start($, clock)
+    await run($, 'task レポートを書く')
+    await turn($, 't1', 'EU の利用状況を報告して')
+    await reply($, 't1', '開始しました。')
+    await clock.advance(3_000)
+    await clock.settle()
+    const ui = await mount($, 'desktop')
+    const rows = (await keys(ui)).filter(k => k.startsWith('st-') && k.endsWith('-b'))
+    expect(new Set(rows).size).toBe(2)
+    await ui.press({ key: rows[1]! })
+    // Only the row you pressed opens.
+    expect((await keys(ui)).filter(k => k === 'st-ask')).toHaveLength(1)
+    await ui.press({ key: 'st-ask' })
+    expect(calls.submits).toHaveLength(1)
+    expect(calls.submits[0].text).toMatch(/^Atlas task k\d+ \(a suggestion the user accepted\): 結果を表にまとめる\n/)
+    expect(await run($, 'tasks')).toContain('結果を表にまとめる')
+
+    const thread = (await keys(ui)).find(k => k.startsWith('sq-') && k.endsWith('-b'))
+    await ui.press({ key: thread! })
+    await ui.press({ key: 'sq-dismiss' })
+    expect(await drawn(ui)).not.toContain('週次と月次のどちらにするか')
+    await turn($, 't2', '続けて')
+    await reply($, 't2', '続けました。')
+    await clock.advance(3_000)
+    await clock.settle()
+    const text = await drawn(ui)
+    expect(text).not.toContain('週次と月次のどちらにするか')
+    // The other suggestion is still offered; the one sent is now your task.
+    expect(text).toContain('検証データを確認する')
     await ui.unmount()
   })
 })
@@ -248,33 +396,51 @@ describe('closing without you', () => {
     expect((await typed($, 'next')).context ?? []).toEqual([])
   })
 
-  test('a summary closes a task it sees finished; a task you reopen stays open until Claude reports it', { timeoutMs: 30_000 }, async ($, on) => {
-    const done = JSON.stringify({ title: 'T', goal: 'G', now: null, outstanding: [], threads: [], done: ['k1'] })
+  test('a summary only offers to close a task it reads as finished: Done closes it, Still open stops the offer', { timeoutMs: 30_000 }, async ($, on) => {
+    const done = JSON.stringify({ title: 'T', goal: 'G', now: null, outstanding: [], threads: [], done: ['k1', 'k2'] })
     const { clock } = host(on, { summary: [done, done] })
     await start($, clock)
     await run($, 'task Write the holdout report')
+    await run($, 'task Check the cohort sizes')
     await turn($, 't1', 'Write the holdout report section')
     await reply($, 't1', 'Wrote the holdout report.')
     await clock.advance(3_000)
     await clock.settle()
-    const ui = await mount($, 'desktop')
-    expect(await drawn(ui)).toContain('0 open · 1 done')
-    await ui.press({ key: 'tasks-toggle' })
-    expect(await drawn(ui)).toContain('done · auto')
-    await ui.press({ key: 'task-k1-b' })
-    expect(await drawn(ui)).toContain('Closed by the session summary. Reopen it if that is wrong.')
-    await ui.press({ key: 'task-k1-reopen' })
-    expect(await drawn(ui)).toContain('1 open · 0 done')
+    for (const surface of SURFACES) {
+      const ui = await mount($, surface)
+      const text = await drawn(ui)
+      // Nothing closed without a press.
+      expect(text).toContain('2 open · 0 done')
+      expect(text).toContain('looks finished')
+      await ui.unmount()
+    }
+    expect(await run($, 'tasks')).toContain('1. ○ Write the holdout report · you · looks finished')
 
+    const ui = await mount($, 'desktop')
+    await ui.press({ key: 'task-k1-b' })
+    expect(await drawn(ui)).toContain('The summary reads this as finished.')
+    expect(await keys(ui)).toEqual(expect.arrayContaining(['task-k1-done', 'task-k1-keep']))
+    await ui.press({ key: 'task-k1-done' })
+    expect(await drawn(ui)).toContain('1 open · 1 done')
+    await ui.press({ key: 'task-k2-b' })
+    await ui.press({ key: 'task-k2-keep' })
+    let text = await drawn(ui)
+    expect(text).toContain('1 open · 1 done')
+    expect(text).not.toContain('looks finished')
+
+    // The next summary says the same: the task you kept open is not offered again.
     await turn($, 't2', 'Polish it')
     await reply($, 't2', 'Polished.')
     await clock.advance(3_000)
     await clock.settle()
-    expect(await drawn(ui)).toContain('1 open · 0 done')
+    text = await drawn(ui)
+    expect(text).toContain('1 open · 1 done')
+    expect(text).not.toContain('looks finished')
 
+    // Claude's own report still closes it.
     await turn($, 't3', 'Finish it')
-    await reply($, 't3', 'Finished the report.\nAtlas: done k1')
-    expect(await drawn(ui)).toContain('0 open · 1 done')
+    await reply($, 't3', 'Checked the sizes.\nAtlas: done k2')
+    expect(await drawn(ui)).toContain('0 open · 2 done')
     await ui.unmount()
   })
 })

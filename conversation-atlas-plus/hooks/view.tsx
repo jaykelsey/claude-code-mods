@@ -4,14 +4,15 @@
 
 import type { Elements, RenderElement } from 'claude-code'
 import type { AtlasQuestion, AtlasRequest, AtlasSessionRow, AtlasState, AtlasTask, AtlasUi } from '../types'
-import { chapterOf, currentRequest, doneTasks, effectiveGoal, type GoalSource, isOpen, openQuestions, openTasks, visibleSuggestions } from './model'
-import { base, norm } from './signals'
+import { chapterOf, currentRequest, doneTasks, effectiveGoal, type GoalSource, isOpen, looksFinished, openQuestions, openTasks, visibleSuggestions } from './model'
+import { base, keyOf } from './signals'
 
 export type ViewAction =
   | { type: 'expand'; id: string }
   | { type: 'edit-goal' }
   | { type: 'set-goal'; text: string }
-  | { type: 'use-goal'; text: string }
+  // `accepted`: the text is not yours (the summary's goal or reading, or Claude Code's /goal).
+  | { type: 'use-goal'; text: string; accepted: boolean }
   | { type: 'auto-goal' }
   | { type: 'dismiss'; text: string }
   | { type: 'add-task'; text: string }
@@ -20,6 +21,7 @@ export type ViewAction =
   | { type: 'ask'; id: string }
   | { type: 'background'; id: string }
   | { type: 'release'; id: string }
+  | { type: 'keep-open'; id: string }
   | { type: 'ask-new'; text: string }
   | { type: 'question'; id: string; status: 'answered' | 'dropped' | 'open' }
   | { type: 'toggle-done' }
@@ -80,12 +82,22 @@ type RowSpec = {
   onPress?: () => void
 }
 
+// The room a row's text has beside its glyph and its meta.
+function roomFor(ctx: ViewCtx, meta = ''): number {
+  return Math.max(8, ctx.width - 2 - (meta ? cells(meta) + 1 : 0))
+}
+
+// A row is one line, so a longer text is cut there. Where a button sends, keeps or pins that text, the
+// whole of it is written out first.
+function isCut(ctx: ViewCtx, text: string, meta = ''): boolean {
+  return cells(text) > roomFor(ctx, meta)
+}
+
 // One line: glyph, text (pressable when it opens detail), and right-aligned meta.
 function row(ctx: ViewCtx, r: RowSpec): RenderElement {
   const { Box, Text, Button } = ctx.el
   const meta = r.meta ?? ''
-  const room = Math.max(8, ctx.width - 2 - (meta ? cells(meta) + 1 : 0))
-  const label = fit(r.text, room)
+  const label = fit(r.text, roomFor(ctx, meta))
   return (
     <Box key={r.key} flexDirection="row">
       <Text color={r.color} dimColor={r.dim && !r.color} bold={r.bold}>{`${r.glyph} `}</Text>
@@ -191,20 +203,25 @@ function goalSection(ctx: ViewCtx, s: AtlasState, u: AtlasUi): RenderElement[] {
     out.push(buttons(ctx, 'goal-edit-actions', [{ key: 'goal-cancel', label: 'Cancel', onPress: () => ctx.act({ type: 'edit-goal' }) }]))
   } else if (goal) {
     const when = goal.at !== null && (goal.source === 'you' || goal.source === 'summary') ? ` · ${ago(ctx.now - goal.at)}` : ''
-    out.push(row(ctx, { key: 'goal', glyph: '◎', color: COLOR.goal, text: goal.text, bold: true, meta: `${GOAL_FROM[goal.source]}${when}` }))
+    const meta = `${GOAL_FROM[goal.source]}${when}`
+    out.push(row(ctx, { key: 'goal', glyph: '◎', color: COLOR.goal, text: goal.text, bold: true, meta }))
+    // Pin keeps exactly this text as your goal, so a goal the row cut is written out whole first.
+    if (isCut(ctx, goal.text, meta)) out.push(note(ctx, 'goal-whole', goal.text, 2))
     const auto: Act = { key: 'goal-auto', label: 'Use auto', onPress: () => ctx.act({ type: 'auto-goal' }) }
     if (goal.source === 'you' && sg.goal) {
       const reading = sg.goal
       out.push(note(ctx, 'goal-reads', `Claude reads it as: ${reading}`, 2))
       out.push(buttons(ctx, 'goal-actions', [
-        { key: 'goal-use', label: 'Use this', onPress: () => ctx.act({ type: 'use-goal', text: reading }) },
+        { key: 'goal-use', label: 'Use this', onPress: () => ctx.act({ type: 'use-goal', text: reading, accepted: true }) },
         { key: 'goal-keep', label: 'Keep mine', onPress: () => ctx.act({ type: 'dismiss', text: reading }) },
         edit,
       ]))
     } else if (goal.source === 'you') {
       out.push(buttons(ctx, 'goal-actions', [edit, auto]))
     } else {
-      out.push(buttons(ctx, 'goal-actions', [edit, { key: 'goal-pin', label: 'Pin', onPress: () => ctx.act({ type: 'use-goal', text: goal.text }) }]))
+      // Your first request is your own words; the summary's goal and Claude Code's /goal are not.
+      const accepted = goal.source !== 'first-request'
+      out.push(buttons(ctx, 'goal-actions', [edit, { key: 'goal-pin', label: 'Pin', onPress: () => ctx.act({ type: 'use-goal', text: goal.text, accepted }) }]))
     }
   } else {
     out.push(note(ctx, 'goal-none', 'No goal yet. It fills in from your first request, or set your own.'))
@@ -264,9 +281,10 @@ export const TASK_FROM: Record<AtlasTask['kind'], string> = {
 }
 const STATUS_WORD: Record<AtlasTask['status'], string> = { running: 'working', pending: 'waiting', done: 'finished', failed: 'failed', stopped: 'stopped' }
 
-// Where a task stands, at the right of its row.
-function taskMeta(t: AtlasTask, now: number): { text: string; color?: string } {
+// Where a task stands, at the right of its row. `finished`: the summary reads it as finished.
+function taskMeta(t: AtlasTask, now: number, finished: boolean): { text: string; color?: string } {
   const when = ago(now - t.updatedAt)
+  if (finished) return { text: 'looks finished', color: COLOR.ok }
   if (t.kind === 'you' && t.status === 'running' && t.dispatch) {
     if (t.dispatch.mode === 'background') return { text: `background agent · ${when}`, color: COLOR.run }
     return t.dispatch.requestId ? { text: `with Claude · ${when}`, color: COLOR.run } : { text: 'queued for Claude', color: COLOR.run }
@@ -276,8 +294,9 @@ function taskMeta(t: AtlasTask, now: number): { text: string; color?: string } {
   return { text: `${TASK_FROM[t.kind]} · ${when}` }
 }
 
-function taskDetail(t: AtlasTask, now: number): string[] {
-  const lines = [`${STATUS_WORD[t.status]} · from ${TASK_FROM[t.kind]} · turn ${t.turn}`]
+function taskDetail(t: AtlasTask, now: number, finished: boolean): string[] {
+  const lines = [`${STATUS_WORD[t.status]} · from ${TASK_FROM[t.kind]}${t.accepted ? ', a suggestion you accepted' : ''} · turn ${t.turn}`]
+  if (finished) lines.push('The summary reads this as finished. Done closes it. Still open keeps it, and the summary stops asking.')
   if (t.status === 'running' && t.dispatch) {
     lines.push(t.dispatch.mode === 'background'
       ? `A background agent took it ${ago(now - t.dispatch.at)} ago. It closes when the agent ends.`
@@ -292,9 +311,10 @@ function taskDetail(t: AtlasTask, now: number): string[] {
   return lines
 }
 
-function taskRows(ctx: ViewCtx, t: AtlasTask, u: AtlasUi): RenderElement[] {
+function taskRows(ctx: ViewCtx, s: AtlasState, t: AtlasTask, u: AtlasUi): RenderElement[] {
   const open = isOpen(t)
-  const meta = taskMeta(t, ctx.now)
+  const finished = looksFinished(s, t)
+  const meta = taskMeta(t, ctx.now, finished)
   const out: RenderElement[] = [
     row(ctx, {
       key: `task-${t.id}`,
@@ -309,38 +329,43 @@ function taskRows(ctx: ViewCtx, t: AtlasTask, u: AtlasUi): RenderElement[] {
     }),
   ]
   if (u.expanded !== t.id) return out
-  out.push(detail(ctx, `task-${t.id}-detail`, taskDetail(t, ctx.now)))
+  // Ask Claude and Background send exactly this text, so a task the row cut is written out whole first.
+  const whole = isCut(ctx, t.text, meta.text) ? [t.text] : []
+  out.push(detail(ctx, `task-${t.id}-detail`, [...whole, ...taskDetail(t, ctx.now, finished)]))
   const press = (a: ViewAction) => () => ctx.act(a)
   const set = (status: 'pending' | 'running' | 'done' | 'drop') => press({ type: 'task', id: t.id, status })
   const remove: Act = { key: `task-${t.id}-drop`, label: 'Remove', onPress: set('drop') }
+  const done: Act = { key: `task-${t.id}-done`, label: 'Done', primary: finished || t.status === 'running', onPress: set('done') }
+  const keep: Act[] = finished ? [{ key: `task-${t.id}-keep`, label: 'Still open', onPress: press({ type: 'keep-open', id: t.id }) }] : []
   const items: Act[] = t.kind !== 'you'
     ? [remove]
     : t.status === 'pending'
       ? [
-          { key: `task-${t.id}-ask`, label: 'Ask Claude', primary: true, onPress: press({ type: 'ask', id: t.id }) },
+          ...(finished ? [done, ...keep] : []),
+          { key: `task-${t.id}-ask`, label: 'Ask Claude', primary: !finished, onPress: press({ type: 'ask', id: t.id }) },
           { key: `task-${t.id}-bg`, label: 'Background', onPress: press({ type: 'background', id: t.id }) },
-          { key: `task-${t.id}-done`, label: 'Done', onPress: set('done') },
+          ...(finished ? [] : [done]),
           remove,
         ]
       : t.status === 'running'
-        ? [
-            { key: `task-${t.id}-done`, label: 'Done', primary: true, onPress: set('done') },
-            { key: `task-${t.id}-release`, label: 'Back to waiting', onPress: press({ type: 'release', id: t.id }) },
-            remove,
-          ]
+        ? [done, ...keep, { key: `task-${t.id}-release`, label: 'Back to waiting', onPress: press({ type: 'release', id: t.id }) }, remove]
         : [{ key: `task-${t.id}-reopen`, label: 'Reopen', onPress: set('pending') }, remove]
   out.push(buttons(ctx, `task-${t.id}-actions`, items))
   return out
 }
 
-// A summary item: shown dim with "suggested" until you add or dismiss it.
+// A summary item: shown dim with "suggested" until you add or dismiss it. Its words are the summary's,
+// and the buttons send or keep exactly them, so the open row writes them out whole above the buttons.
 function suggestionRows(ctx: ViewCtx, prefix: string, text: string, u: AtlasUi, add: ViewAction, addLabel: string, glyph: string, more: readonly Act[] = []): RenderElement[] {
-  const id = `sg:${prefix}:${norm(text)}`
+  const name = keyOf(text)
+  const id = `sg:${prefix}:${name}`
+  const key = `${prefix}-${Array.from(name).slice(0, 40).join('')}`
   const out: RenderElement[] = [
-    row(ctx, { key: `${prefix}-${norm(text).slice(0, 40)}`, glyph, text, dim: true, italic: true, meta: 'suggested', onPress: () => ctx.act({ type: 'expand', id }) }),
+    row(ctx, { key, glyph, text, dim: true, italic: true, meta: 'suggested', onPress: () => ctx.act({ type: 'expand', id }) }),
   ]
   if (u.expanded !== id) return out
-  out.push(buttons(ctx, `${prefix}-${norm(text).slice(0, 40)}-actions`, [
+  out.push(detail(ctx, `${key}-whole`, [`From the summary: ${text}`]))
+  out.push(buttons(ctx, `${key}-actions`, [
     { key: `${prefix}-add`, label: addLabel, primary: true, onPress: () => ctx.act(add) },
     ...more,
     { key: `${prefix}-dismiss`, label: 'Dismiss', onPress: () => ctx.act({ type: 'dismiss', text }) },
@@ -353,7 +378,7 @@ function tasksSection(ctx: ViewCtx, s: AtlasState, u: AtlasUi): RenderElement[] 
   const done = doneTasks(s)
   const sg = visibleSuggestions(s)
   const out: RenderElement[] = [heading(ctx, 'h-tasks', 'TASKS', open.length + done.length ? `${open.length} open · ${done.length} done` : undefined)]
-  for (const t of open) out.push(...taskRows(ctx, t, u))
+  for (const t of open) out.push(...taskRows(ctx, s, t, u))
   for (const text of sg.outstanding) {
     const ask: Act = { key: 'st-ask', label: 'Ask Claude', onPress: () => ctx.act({ type: 'ask-new', text }) }
     out.push(...suggestionRows(ctx, 'st', text, u, { type: 'add-task', text }, 'Add task', '○', [ask]))
@@ -364,7 +389,7 @@ function tasksSection(ctx: ViewCtx, s: AtlasState, u: AtlasUi): RenderElement[] 
       : "No tasks yet. Subagents, background jobs and Claude's lists show up here. /atlas task <text> adds your own."))
   }
   if (done.length) {
-    if (u.showDone) for (const t of done.slice(0, 20)) out.push(...taskRows(ctx, t, u))
+    if (u.showDone) for (const t of done.slice(0, 20)) out.push(...taskRows(ctx, s, t, u))
     const { Button } = ctx.el
     out.push(
       <Button key="tasks-toggle" label={u.showDone ? 'Hide finished' : `Show ${done.length} finished`} plain dimColor onPress={() => ctx.act({ type: 'toggle-done' })} />,
