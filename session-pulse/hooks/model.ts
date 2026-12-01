@@ -243,7 +243,7 @@ function isPeerFile(entry: Listed, own: string | undefined): boolean {
   return entry.kind === 'file' && entry.isLink !== true && entry.name !== own && isLiveName(entry.name)
 }
 
-/** Whether a listed file is another session's to follow: not long gone. Empty, it is caught mid-write and not read. */
+/** Whether a listed file is another session's to follow: not long gone. One caught empty, mid-write, reads as broken. */
 export function isPeerEntry(entry: Listed, own: string | undefined, now: number): boolean {
   return isPeerFile(entry, own) && now - entry.mtimeMs < STALE_MS
 }

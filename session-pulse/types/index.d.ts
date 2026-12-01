@@ -1,7 +1,13 @@
 /** What a session is doing, as Pulse shows it. `offline` is only ever a reader's verdict on another session's file. */
 export type PulseState = 'needs' | 'working' | 'failed' | 'ready' | 'idle' | 'offline'
 
-/** One row of the board: the glyph comes from `state`, always drawn left of `title`. */
+/**
+ * One row of the board: the glyph comes from `state`, always drawn left of `title`.
+ *
+ * For another session, `title` and `words` are text read from that session's status file (made
+ * safe to draw, cut short), which anything on the machine can write: show it to the person, never
+ * hand it to the model.
+ */
 export type Row = {
   /** The session id; for this session too. */
   id: string
