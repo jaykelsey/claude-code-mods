@@ -16,8 +16,12 @@ export const BUSY_BEAT_MS = 2_000
 export const IDLE_BEAT_MS = 5_000
 /** A file with no beat for max(this, 3 beats) is offline. */
 export const OFFLINE_MIN_MS = 20_000
-/** A file older than this is never read: it is a session long gone. */
+/** A file older than this is never read: it is a session long gone, and its file is swept. */
 export const STALE_MS = 24 * 3_600_000
+/** A beat may lead the reader's clock by this much (two clocks a little apart); past it, it is cut back. */
+export const SKEW_MS = 5_000
+/** At most this many long-gone files are removed at one look: a folder left full is cleared over a few looks, not in one beat. */
+export const SWEEP_MAX = 20
 /** At most this many other sessions get a row; the rest are counted on one line. */
 export const MAX_ROWS = 8
 /** Longest title and status words kept, in characters. */
@@ -129,7 +133,12 @@ export function statusOf(self: Self, asks: Iterable<Ask>, background: number, no
 // The status file
 // ---------------------------------------------------------------------------
 
-/** One session's file. Labels and times only: never a prompt, thinking or answer. */
+/**
+ * One session's file, as a reader takes it: the session id, the project folder's name, the name
+ * shown (`title`: the app's session title, which the app makes from the conversation, or a
+ * `/pulse name`), the state, its status words (a tool's name among them) and times. The session's
+ * own copy also carries `label`, its `/pulse name`. No prompt, thinking or answer is written.
+ */
 export type LiveFile = {
   v: 1
   id: string
@@ -187,8 +196,12 @@ export function closedFileOf(input: { id: string; now: number; project: string; 
   return { v: 1, id: input.id, beat: input.now, every: IDLE_BEAT_MS, project: input.project, ...(title === '' ? {} : { title }), state: 'idle', since: input.now, words: 'Closed', closed: true }
 }
 
-/** Reads a file another session wrote; undefined for anything that is not one (a half write, junk). */
-export function parseFile(text: string): LiveFile | undefined {
+/**
+ * Reads a file another session wrote, at `now`; undefined for anything that is not one (a half
+ * write, junk). A beat ahead of the reader's clock is cut back to it, so no file stays alive on
+ * a time that has not come: once it stops changing it goes offline like any other.
+ */
+export function parseFile(text: string, now: number): LiveFile | undefined {
   let raw: unknown
   try {
     raw = JSON.parse(text)
@@ -202,23 +215,48 @@ export function parseFile(text: string): LiveFile | undefined {
   if (one.v !== 1 || typeof one.id !== 'string' || liveFileName(one.id) === undefined) return undefined
   if (state === undefined || !isNumber(one.beat) || !isNumber(one.since) || !isNumber(one.every) || one.every <= 0) return undefined
   const title = clean(one.title, TITLE_CHARS)
+  const beat = Math.min(one.beat, now + SKEW_MS)
   return {
     v: 1,
     id: one.id,
-    beat: one.beat,
+    beat,
     every: Math.min(one.every, 60_000),
     project: clean(one.project, 40) || 'session',
     ...(title === '' ? {} : { title }),
     state,
-    since: Math.min(one.since, one.beat),
+    since: Math.min(one.since, beat),
     words: clean(one.words, WORDS_CHARS),
     ...(one.closed === true ? { closed: true as const } : {}),
   }
 }
 
-/** Whether a listed file is worth reading: another session's, not empty, not long gone. */
-export function isPeerEntry(entry: { name: string; kind: string; size: number; mtimeMs: number }, own: string | undefined, now: number): boolean {
-  return entry.kind === 'file' && entry.name.endsWith('.json') && entry.name !== own && entry.size > 0 && now - entry.mtimeMs < STALE_MS
+/** One entry of the live folder, as the listing gives it: the entry itself, a link not followed. */
+export type Listed = { name: string; kind: string; size: number; mtimeMs: number; isLink?: boolean }
+
+/** Whether a name in the live folder is a session's file name: `<session id>.json`. */
+export function isLiveName(name: string): boolean {
+  return name.endsWith('.json') && liveFileName(name.slice(0, -'.json'.length)) === name
+}
+
+/** Whether a listed entry is another session's file: a regular file named for a session id. A link is never one. */
+function isPeerFile(entry: Listed, own: string | undefined): boolean {
+  return entry.kind === 'file' && entry.isLink !== true && entry.name !== own && isLiveName(entry.name)
+}
+
+/** Whether a listed file is another session's to follow: not long gone. Empty, it is caught mid-write and not read. */
+export function isPeerEntry(entry: Listed, own: string | undefined, now: number): boolean {
+  return isPeerFile(entry, own) && now - entry.mtimeMs < STALE_MS
+}
+
+/**
+ * The files to sweep at this look: other sessions' files not written for a day, at most
+ * SWEEP_MAX. Only regular files named for a session id; never a link, a folder or any other name.
+ */
+export function staleNames(entries: readonly Listed[], own: string | undefined, now: number): string[] {
+  return entries
+    .filter(entry => isPeerFile(entry, own) && now - entry.mtimeMs >= STALE_MS)
+    .slice(0, SWEEP_MAX)
+    .map(entry => entry.name)
 }
 
 // ---------------------------------------------------------------------------
