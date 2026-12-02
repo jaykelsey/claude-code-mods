@@ -27,7 +27,7 @@ import {
   partialField,
 } from './activity'
 import type { Facts, Shown, Work } from './activity'
-import { FACE_TEXT, bandLabel } from './draw'
+import { FACE_TEXT, HEAD, bandLabel, bubbleOf, headSvg, legendOf, paneLayout, sceneAlt, sceneCells, sceneSvg } from './draw'
 
 export const PANE = 'companion'
 export const PANE_TITLE = 'Companion'
@@ -569,17 +569,87 @@ export const register: Register = (on, options) => {
     const what = await read($, now)
     const { Box, Text, Button } = $.ui.resolve(e)
     const isWaiting = what.activity === 'waiting'
+    let face
+    if (e.surface === 'terminal') {
+      face = <Text color={isWaiting ? 'warning' : 'claude'}>{FACE_TEXT[what.activity]}</Text>
+    } else {
+      const { Svg } = $.ui.resolve(e)
+      face = <Svg key="companion-face" source={headSvg(what.activity)} alt={FACE_TEXT[what.activity]} width={HEAD.width * HEAD.scale} height={HEAD.height * HEAD.scale} />
+    }
 
     return (
       <Box flexDirection="column">
         {below}
-        <Box key="companion-band" flexDirection="row" columnGap={1}>
-          <Text color={isWaiting ? 'warning' : 'claude'}>{FACE_TEXT[what.activity]}</Text>
+        <Box key="companion-band" flexDirection="row" alignItems="center" columnGap={1}>
+          {face}
           <Text bold={isWaiting} dimColor={what.activity === 'idle'} wrap="truncate-end">
             {bandLabel(what.label, e.props.bodyColumns)}
           </Text>
           <Button key="companion" label="Companion" onPress={() => void openPane($)} />
         </Box>
+      </Box>
+    )
+  })
+
+  // The pane: the character at its desk, the thought bubble, and what the badges stand for.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const what = await read($, now)
+    const text = await read($, thought)
+    const hushed = await read($, isHushed)
+    // The seconds are read only while they count: a tick then redraws the pane, and only then.
+    const seconds = what.isThinking && text === '' ? await read($, beat) : 0
+    const layout = paneLayout(e.props.bodyColumns)
+    const bubble = bubbleOf(what, text, { layout, seconds, isHidden: !m.isShowingThoughts || hushed })
+    const legend = legendOf(what.badges)
+    const isWaiting = what.activity === 'waiting'
+
+    let picture
+    if (e.surface === 'terminal') {
+      const { Raster } = $.ui.resolve(e)
+      const frame = sceneCells(what)
+      picture = <Raster key="scene" columns={frame.columns} rows={frame.rows} cells={frame.cells} />
+    } else {
+      // An image, not an interactive frame: its two frames still take turns in it, and a new
+      // picture replaces the old one in place.
+      const { Svg } = $.ui.resolve(e)
+      picture = <Svg key="scene" source={sceneSvg(what)} alt={sceneAlt(what)} />
+    }
+
+    return (
+      <Box flexDirection="column" rowGap={1}>
+        <Box key="stage" flexDirection={layout.isBeside ? 'row' : 'column'} columnGap={2} rowGap={1} alignItems="flex-start">
+          <Box flexShrink={0}>{picture}</Box>
+          {bubble === undefined ? null : (
+            <Box key="bubble" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} flexShrink={1}>
+              <Text key="bubble-title" bold>
+                {bubble.title}
+              </Text>
+              {bubble.lines.map((line, i) => (
+                <Text key={`thought-${i}`} italic dimColor={!what.isThinking}>
+                  {line}
+                </Text>
+              ))}
+            </Box>
+          )}
+        </Box>
+        <Box key="caption" flexDirection="column">
+          <Text key="label" bold color={isWaiting ? 'warning' : undefined} wrap="truncate-end">
+            {what.label}
+          </Text>
+          {legend === '' ? null : (
+            <Text key="legend" dimColor wrap="truncate-end">
+              On screen: {legend}
+            </Text>
+          )}
+        </Box>
+        {m.isShowingThoughts ? (
+          <Button key="thoughts" label={hushed ? 'Show thoughts' : 'Hide thoughts'} onPress={() => hush($, m, !hushed)} />
+        ) : (
+          <Text key="thoughts-off" dimColor>
+            Thoughts are hidden by this mod's "thoughts" option.
+          </Text>
+        )}
       </Box>
     )
   })

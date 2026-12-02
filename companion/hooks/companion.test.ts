@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { DONE_MS, HOLD_MS, OOPS_MS, STICKY_MS, WAIT_DELAY_MS } from './activity'
-import { FACE_TEXT, bandLabel } from './draw'
+import { FACE_TEXT, bandLabel, headSvg } from './draw'
 import { PANE } from './register'
 import {
   BAND,
@@ -33,7 +33,18 @@ describe('the row above the prompt', () => {
       const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text)
       // What the engine and the mods before this one put in the band stays.
       expect(texts.includes('ENGINE BAND')).toBe(true)
-      expect(texts.filter(text => text !== 'ENGINE BAND')).toEqual([FACE_TEXT.idle, 'Ready when you are'])
+      const mine = texts.filter(text => text !== 'ENGINE BAND')
+      if (surface === 'terminal') {
+        expect(mine).toEqual([FACE_TEXT.idle, 'Ready when you are'])
+        expect(await ui.find({ type: 'Svg' })).toBeUndefined()
+      } else {
+        // The face is the character's own head: a small still image, with the text face as its description.
+        expect(mine).toEqual(['Ready when you are'])
+        const face = await ui.find({ type: 'Svg' })
+        expect(face?.props.source).toBe(headSvg('idle'))
+        expect(face?.props.alt).toBe(FACE_TEXT.idle)
+        expect(face?.props.isInteractive).toBeUndefined()
+      }
       expect((await ui.find({ type: 'Box', key: 'companion-band' }))?.props.flexDirection).toBe('row')
       const button = await ui.find({ type: 'Button', key: 'companion' })
       expect(button?.props.label).toBe('Companion')

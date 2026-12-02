@@ -33,9 +33,10 @@ export type Beat = TurnStepChunk | (() => Promise<void> | void)
 /**
  * The clock beneath the mod, moved by hand, with its timers in view.
  *
- * The kit's mock clock is not used: advancing it while a model stream is open (a test does that
- * between two chunks) waits for the stream's event to end, which waits for the test.
- * A cancelled timer cannot be told from a live one here; fired, it runs nothing.
+ * The kit's mock clock is not used. Its `advance` returns once the engine is quiet, and between two
+ * chunks of a model stream (where these tests move the time) the engine is not quiet until the
+ * stream ends, which waits for the test. A cancelled timer cannot be told from a live one here;
+ * fired, it runs nothing.
  */
 export type Clock = {
   now: () => number
@@ -131,8 +132,8 @@ export type World = {
   commands: string[]
   /** Whether a pane finds room. */
   hasRoom: boolean
-  /** Every Raster repaint the mod asked for. */
-  blits: { requestId: string; key: string }[]
+  /** Every value the mod wrote to the session's state, in order. */
+  writes: { key: string; value: unknown }[]
 }
 
 /** The engine beneath the mod. */
@@ -149,7 +150,7 @@ export function engine($: Engine, on: On): World {
     opened: [],
     commands: [],
     hasRoom: true,
-    blits: [],
+    writes: [],
   }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -181,11 +182,12 @@ export function engine($: Engine, on: On): World {
 
     return { value: world.hasRoom ? { isPlaced: true } : { isPlaced: false, reason: 'no room' } } as never
   })
-  on('ui.blit', (_$, e) => {
-    world.blits.push({ requestId: e.requestId, key: e.key })
+  // The kit keeps the state itself; this only looks at what goes into it.
+  on('state.set' as never, ((_$: unknown, e: { key: string; value: unknown }, next: (e: unknown) => unknown) => {
+    world.writes.push({ key: e.key, value: e.value })
 
-    return { value: {} }
-  })
+    return next(e)
+  }) as never)
   on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
     const { Text } = $.ui.resolve(e)
 
@@ -263,3 +265,19 @@ export async function watchBand($: Engine): Promise<{ label: () => Promise<strin
     close: () => ui.unmount(),
   }
 }
+
+/** The pane as it shows now. */
+export const mountPane = ($: Engine, surface: Surface = 'desktop', props: object = PANE_PROPS) =>
+  $.ui.mount({ plugin: 'companion', surface, component: 'Pane', requestId: 'companion', props } as never)
+
+/** Every text the pane holds, top to bottom. */
+export async function paneTexts($: Engine, surface: Surface = 'desktop', props: object = PANE_PROPS): Promise<string[]> {
+  const ui = await mountPane($, surface, props)
+  const texts = (await ui.findAll({ type: 'Text' })).map(node => node.text ?? '')
+  await ui.unmount()
+
+  return texts
+}
+
+/** Everything the mod wrote to the state, as one text to search. */
+export const written = (world: World): string => JSON.stringify(world.writes)
