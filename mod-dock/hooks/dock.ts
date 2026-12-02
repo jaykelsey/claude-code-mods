@@ -22,6 +22,7 @@ export type Window = { pane: string; title: string }
 /** Mods whose pane id the dock knows. Any other loaded mod opens the dock's own detail view. */
 const KNOWN = new Map<string, Window>([
   ['agent-radar', { pane: 'agents', title: 'Subagents' }],
+  ['companion', { pane: 'companion', title: 'Companion' }],
   ['usage-meter', { pane: 'meter', title: 'Usage' }],
   ['conversation-atlas', { pane: 'atlas', title: 'Atlas' }],
   ['conversation-atlas-plus', { pane: 'atlas', title: 'Atlas' }],

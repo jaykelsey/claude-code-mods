@@ -1,0 +1,29 @@
+{
+  "name": "companion",
+  "version": "0.1.0",
+  "description": "A pixel companion that shows what Claude is doing right now, in plain words: thinking (with a thought bubble of Claude's own thinking), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A one-line row above the prompt and a /companion pane, on the terminal, the desktop app and VS Code, with or without subagents. Reads the session's thinking text and tool inputs in memory to pick the scene, and keeps only the activity sentence, the badge names and the last few lines of thinking in the session's state while a turn runs. Reads and writes no file, uses no store, calls no model and sends nothing out.",
+  "author": {
+    "name": "jaykelsey"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "thoughts": {
+      "type": "string",
+      "title": "Thought bubble",
+      "description": "show (default): the bubble shows the last lines of Claude's thinking as it streams. hide: the bubble only says that Claude is thinking, and for how long; use it when you share your screen. Any value other than show hides the thinking, so a mistyped value never puts it on screen.",
+      "default": "show"
+    },
+    "openAtStart": {
+      "type": "string",
+      "title": "Open the pane when a session starts",
+      "description": "on (default): the companion pane opens when an interactive session starts. off: only the row above the prompt shows, and /companion or the row's button opens the pane.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
+    }
+  },
+  "license": "MIT",
+  "repository": "https://github.com/jaykelsey/claude-code-mods"
+}

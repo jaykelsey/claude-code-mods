@@ -16,6 +16,11 @@
       "description": "A pixel mascot in the band above the prompt that reacts to what the session is doing. Sends nothing out."
     },
     {
+      "name": "companion",
+      "source": "./companion",
+      "description": "A pixel companion that shows what Claude is doing in plain words: thinking (with a thought bubble), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. Sends nothing out."
+    },
+    {
       "name": "context-keeper",
       "source": "./context-keeper",
       "description": "Toasts at 60% and 75% of the compaction point that ask you to run /compact at the end of a task. /keeper shows the context fill."

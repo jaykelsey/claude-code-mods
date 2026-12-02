@@ -423,6 +423,13 @@ describe('rows and words', () => {
     expect(self?.window).toEqual({ pane: 'dock', title: 'Mod dock' })
   })
 
+  test('the companion opens its own window, by the pane id and title it uses itself', () => {
+    const rows = rowsOf({ loaded: [{ name: 'companion', command: 'companion' }], panes: ['companion'] })
+    const row = rows.find(one => one.name === 'companion')
+    expect(row?.window).toEqual({ pane: 'companion', title: 'Companion' })
+    expect(row?.isOpen).toBe(true)
+  })
+
   test('a status carries its reason in plain words', () => {
     const rows = rowsOf()
     expect(rows.find(row => row.name === 'agent-radar')?.reason).toContain('seen through /radar')
