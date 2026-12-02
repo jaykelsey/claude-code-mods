@@ -105,7 +105,7 @@ npx tsx companion/art/render.ts
 - `hooks/draw.ts`: the scene as SVG and as terminal cells, the pane's layout and the bubble's words (pure)
 - `hooks/register.tsx`: the hooks
 - `hooks/testkit.ts`: a stand-in engine and a hand clock for the tests
-- `hooks/*.test.ts`: 136 tests
+- `hooks/*.test.ts`: 137 tests
 
 ## Check
 
@@ -116,9 +116,13 @@ npx tsx companion/art/render.ts
 
 The tests use their own clock (`handClock` in `hooks/testkit.ts`) and not the kit's `mock.clock()`: the kit's `advance()` waits for the engine to go quiet, which never happens between two chunks of an open `turn.step` stream.
 
-## Not yet checked in a live session
+## What has been checked, and what has not
 
-The tests drive the hooks with a stand-in engine. Two things need a signed-in Claude Code session to confirm:
+The tests drive the hooks with a stand-in engine.
 
-- that thinking text reaches `turn.step` for your model and settings. When it does not (thinking off, or a model that returns none), the bubble shows `Thinking · 12s` with `…` and no text. That path is tested.
-- how the pane's SVG and the terminal cells look in your theme and at your pane width.
+The mod has also run inside Claude Code 2.1.334 in a terminal, against a scripted stand-in for the model on localhost. That run showed the row, the pane opening at start, the thought bubble filling as thinking streamed, `Thinking · 3s` when no thinking text came, `Writing Python for Snowflake`, `Running SQL on BigQuery`, `Analyzing the results`, the wait on a permission ask, `Done`, `/companion hide` and a hot reload.
+
+Not yet checked, because both need a signed-in session:
+
+- that a real model's thinking text reaches `turn.step` for your model and settings. When it does not, you get the `Thinking · 3s` bubble.
+- the pane on the desktop app and in VS Code. Its SVG has only been looked at in a browser.
