@@ -143,6 +143,14 @@ describe('the pane', () => {
     await narrow.unmount()
   })
 
+  test('the sentence wraps in the pane, so a long one is whole in a narrow pane', async ($, on) => {
+    engine($, on)
+    await startSession($)
+    const ui = await mountPane($, 'terminal', { ...PANE_PROPS, bodyColumns: 44 })
+    expect((await ui.find({ type: 'Text', key: 'label' }))?.props.wrap).toBe('wrap')
+    await ui.unmount()
+  })
+
   test('the picture changes with the scene, not with each line of thinking', async ($, on) => {
     const world = engine($, on)
     await startSession($)

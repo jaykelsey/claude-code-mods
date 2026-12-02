@@ -636,11 +636,11 @@ export const register: Register = (on, options) => {
           )}
         </Box>
         <Box key="caption" flexDirection="column">
-          <Text key="label" bold color={isWaiting ? 'warning' : undefined} wrap="truncate-end">
+          <Text key="label" bold color={isWaiting ? 'warning' : undefined} wrap="wrap">
             {what.label}
           </Text>
           {legend === '' ? null : (
-            <Text key="legend" dimColor wrap="truncate-end">
+            <Text key="legend" dimColor wrap="wrap">
               On screen: {legend}
             </Text>
           )}
