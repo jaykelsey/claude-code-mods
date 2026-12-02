@@ -147,7 +147,8 @@ describe('the pane', () => {
     engine($, on)
     await startSession($)
     const ui = await mountPane($, 'terminal', { ...PANE_PROPS, bodyColumns: 44 })
-    expect((await ui.find({ type: 'Text', key: 'label' }))?.props.wrap).toBe('wrap')
+    const texts = await ui.findAll({ type: 'Text' })
+    expect(texts.find(node => node.text === IDLE_SCENE.label)?.props.wrap).toBe('wrap')
     await ui.unmount()
   })
 
