@@ -40,7 +40,8 @@ export type Now = {
 declare module 'claude-code' {
   interface PluginState {
     companion: {
-      now: Now
+      /** Tagged with a shape: a value an earlier version stored is declined, not misread. */
+      now: Shaped<Now>
       /** The last lines of the main session's thinking in the running turn; empty between turns and while thoughts are hidden. */
       thought: string
       /** Whole seconds the current activity has run, counted only while the bubble has no thinking text to show. */
