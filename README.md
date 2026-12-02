@@ -19,6 +19,7 @@ Then run `/reload-plugins`. A session that already runs an older version of a mo
 | --- | --- |
 | [`agent-radar`](agent-radar/) | Pixel-art studio view of your subagents, a cross-session tracker, and a router that picks each subagent's model and effort. |
 | [`clawd`](clawd/) | Pixel mascot in the band above the prompt. Scenes follow the session: working by tool, waiting on you, delegating, a party when a turn ends. |
+| [`companion`](companion/) | A pixel companion that shows what Claude is doing in plain words: thinking (with a thought bubble), writing Python or JavaScript, querying Snowflake or BigQuery, analyzing, waiting on you. A row above the prompt and a `/companion` pane. |
 | [`context-keeper`](context-keeper/) | Toasts at 60% and 75% of the compaction point. `/keeper` shows status. |
 | [`conversation-atlas-plus`](conversation-atlas-plus/) | Live map of the session and your other sessions. A rebuild of Conversation Atlas (MIT, by Neel). |
 | [`delegate`](delegate/) | Consistent subagent deployment: policy, nudge, check on each Agent call, caps, warn-only budgets and `/delegate score`. |
@@ -40,6 +41,8 @@ Use the Claude Code binary at `$CLAUDE_CODE_EXECPATH`. An older `claude` on `PAT
 ## Privacy
 
 No mod sends session content anywhere except through Claude Code's own Anthropic client. `plugin validate` prints each mod's `calls:` line, and the mods that touch the network carry an egress test. Mods that keep state on disk write only small status files under `~/.claude/<mod>/`.
+
+`companion` puts the last lines of Claude's thinking in its pane while a turn runs. It keeps them in the session's state only, clears them when the turn ends, and writes none of it to disk. Set its `thoughts` option to `hide` when you share your screen.
 
 ## License
 
