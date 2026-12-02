@@ -46,7 +46,7 @@ export const FRAME_MS = 450
 const DESK_Y = 22
 
 /** What the picture shows: the activity, its badges, and whether a thought is rising. */
-export type Scene = Pick<Now, 'activity' | 'badges' | 'isThinking'>
+export type Scene = { readonly activity: Activity; readonly badges: readonly Badge[]; readonly isThinking: boolean }
 
 const LANGUAGES: ReadonlySet<string> = new Set(Object.keys(LANGUAGE_TILE))
 
@@ -215,7 +215,7 @@ export function headSvg(activity: Activity): string {
 }
 
 /** The picture in words, for a screen reader. */
-export function sceneAlt(now: Pick<Now, 'label' | 'badges'>): string {
+export function sceneAlt(now: { readonly label: string; readonly badges: readonly Badge[] }): string {
   const badges = now.badges.map(badge => BADGE_NAME[badge]).join(' and ')
 
   return `The companion at its desk. ${now.label}.${badges === '' ? '' : ` On its screen: ${badges}.`}`

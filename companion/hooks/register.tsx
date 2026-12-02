@@ -316,7 +316,9 @@ function prepare(m: Memory, block: Block, isPreparing: boolean): Work | undefine
 
 export const register: Register = (on, options) => {
   // Any value but `show` hides the thinking: a mistyped option must not put it on a shared screen.
-  const m = newMemory((options['thoughts'] ?? 'show') === 'show')
+  // (The manifest gives this option no list of values for that reason: the engine reads a value
+  // outside a list as the default, which here is `show`.)
+  const m = newMemory(String(options['thoughts'] ?? 'show').trim().toLowerCase() === 'show')
   const isOpeningAtStart = (options['openAtStart'] ?? 'on') === 'on'
 
   on('session.start', async ($, e, next) => {

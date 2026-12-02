@@ -10,12 +10,8 @@
     "thoughts": {
       "type": "string",
       "title": "Thought bubble",
-      "description": "show (default): the bubble shows the last lines of Claude's thinking as it streams. hide: the bubble only says that Claude is thinking, and for how long; use it when you share your screen. Any other value hides the thinking.",
-      "default": "show",
-      "options": [
-        "show",
-        "hide"
-      ]
+      "description": "show (default): the bubble shows the last lines of Claude's thinking as it streams. hide: the bubble only says that Claude is thinking, and for how long; use it when you share your screen. Any value other than show hides the thinking, so a mistyped value never puts it on screen.",
+      "default": "show"
     },
     "openAtStart": {
       "type": "string",
