@@ -147,5 +147,87 @@ class Files(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(folder)), before)
 
 
+class Web(unittest.TestCase):
+    def test_the_board_for_the_page_has_every_session_in_order_with_its_avatar(self):
+        board = pw.board_data(files(), T0, "12:00:00")
+        self.assertEqual([row["title"] for row in board["rows"]], ["Billing API", "Docs site", "Data pipeline", "Old notes", "Mobile app"])
+        self.assertEqual(board["rows"][0], dict(board["rows"][0], state="needs", glyph="▲", words="Answer a question", time="waited 6m",
+                                                details=[["Goal", "Move invoice export to the queue"], ["Asks", "Which queue library?"]]))
+        self.assertEqual((board["title"], board["counts"], board["needs"], board["clock"]), ("▲ 1 needs you · Sessions", "▲ 1 needs you · ◐ 1 working · ✓ 1 ready", 1, "12:00:00"))
+        self.assertEqual(board["rows"][3]["details"], [])
+
+    def test_an_avatar_is_a_small_image_of_sprite_pixels_only(self):
+        seen = set()
+        for state in pw.ORDER:
+            image = pw.head_svg("p1", state)
+            seen.add(image)
+            self.assertTrue(re.fullmatch(r'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">(<rect x="\d+" y="\d+" width="\d+" height="1" fill="#[0-9a-f]{6}"/>)+</svg>', image), state)
+            self.assertLess(len(image), 6000)
+        # Idle and waiting share the companion's resting face.
+        self.assertEqual(len(seen), 5)
+        self.assertNotEqual(pw.head_svg("p1", "idle"), pw.head_svg("p2", "idle"))
+        self.assertIn('fill="%s"' % pw.look_of("p1")[1]["h"], pw.head_svg("p1", "idle"))
+
+    def test_a_sessions_words_reach_the_page_as_data_and_the_page_writes_them_as_text(self):
+        board = pw.board_data(files([record("x", state="working", title="<img src=x onerror=alert(1)>", goal="</script><b>bold")]), T0)
+        self.assertEqual(board["rows"][0]["title"], "<img src=x onerror=alert(1)>")
+        self.assertNotIn("onerror", board["rows"][0]["avatar"])
+        # The page builds every node with textContent and never with markup from the board.
+        self.assertNotIn("innerHTML", pw.PAGE)
+        self.assertNotIn("insertAdjacentHTML", pw.PAGE)
+        self.assertNotIn("document.write", pw.PAGE)
+
+    def test_only_this_computers_own_names_are_answered(self):
+        self.assertTrue(pw.is_own_host("127.0.0.1:8765", 8765))
+        self.assertTrue(pw.is_own_host("localhost:8765", 8765))
+        for host in ("", "evil.example", "evil.example:8765", "127.0.0.1", "127.0.0.1:9999", "127.0.0.1.evil.example:8765"):
+            self.assertFalse(pw.is_own_host(host, 8765), host)
+
+    def test_the_server_answers_the_page_and_the_board_on_127_0_0_1_and_nothing_else(self):
+        import http.client
+        import threading
+        with tempfile.TemporaryDirectory() as folder:
+            now = int(__import__("time").time() * 1000)
+            with open(os.path.join(folder, "p2.json"), "w", encoding="utf-8") as handle:
+                json.dump(dict(RECORDS[1], beat=now, since=now - 120000), handle)
+            with open(os.path.join(folder, "secret.txt"), "w") as handle:
+                handle.write("not served")
+            first = pw.make_server(folder, 18765)
+            # A taken port: the next one is used.
+            second = pw.make_server(folder, first.server_address[1])
+            self.assertEqual(first.server_address[0], "127.0.0.1")
+            self.assertNotEqual(second.server_address[1], first.server_address[1])
+            second.server_close()
+            port = first.server_address[1]
+            thread = threading.Thread(target=first.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def get(path, host=None, method="GET"):
+                    link = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    link.request(method, path, headers={} if host is None else {"Host": host})
+                    reply = link.getresponse()
+                    body = reply.read().decode("utf-8")
+                    link.close()
+                    return reply, body
+                reply, body = get("/")
+                self.assertEqual((reply.status, reply.getheader("Content-Type")), (200, "text/html; charset=utf-8"))
+                self.assertEqual(body, pw.PAGE)
+                self.assertEqual(reply.getheader("Content-Security-Policy"), pw.PAGE_POLICY)
+                self.assertEqual(reply.getheader("Cache-Control"), "no-store")
+                self.assertIsNone(reply.getheader("Access-Control-Allow-Origin"))
+                reply, body = get("/board.json")
+                self.assertEqual(reply.status, 200)
+                self.assertEqual([row["title"] for row in json.loads(body)["rows"]], ["Billing API"])
+                for path in ("/secret.txt", "/p2.json", "/../secret.txt", "/board.json?x=1"):
+                    self.assertEqual(get(path)[0].status, 404, path)
+                self.assertEqual(get("/board.json", host="evil.example")[0].status, 403)
+                self.assertEqual(get("/", host="evil.example:%d" % port)[0].status, 403)
+                self.assertEqual(get("/", method="POST")[0].status, 501)
+            finally:
+                first.shutdown()
+                first.server_close()
+                thread.join(5)
+
+
 if __name__ == "__main__":
     unittest.main()

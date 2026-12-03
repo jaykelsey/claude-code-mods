@@ -68,9 +68,24 @@ python3 <the mod's folder>/bin/pulse-watch.py
 From a clone of this repository that is `python3 session-pulse/bin/pulse-watch.py`. It needs Python 3.8 or later and nothing else: no Node, no packages. On Windows use `py` in place of `python3`.
 
 - It lists every session with a status file, in the board's order, with the same words and the same avatars. What does not fit the window's height is counted on one line.
-- It reads the status files every 2 seconds. It writes no file, makes no network request and no model call.
+- It reads the status files every 2 seconds. It writes no file, makes no model call and sends nothing out.
 - The window's title says who waits (`▲ 1 needs you · Sessions`), so it reads from the taskbar too.
 - `--bell` rings the terminal bell when another session starts to wait on you. `--once` prints the board once and exits. `--no-color` (or `NO_COLOR`) draws plain text with no avatars. `--dir <folder>` reads another folder. `q` or Ctrl+C quits.
+### In a browser window
+
+```
+python3 session-pulse/bin/pulse-watch.py --web
+```
+
+![The board in a browser window](docs/window-web.png)
+
+This opens the board as a page in your browser, at `http://127.0.0.1:8765/`, and keeps it current every 2 seconds. The avatars are the companions' full heads, with the face of each state, and the page follows your light or dark setting. The tab's title says who waits. Ctrl+C in the terminal stops it; the page then says the program has stopped.
+
+- The program serves the page from this computer to this computer: it listens on `127.0.0.1` only, so no other machine can reach it, and it turns away a request that does not name `127.0.0.1` or `localhost`. Another user signed in to the same computer could open the address while it runs.
+- It answers two addresses, the page and the board's data, and nothing else. It serves no file from disk, and the page loads nothing from the internet.
+- `--port <number>` picks another port (the next free one is used if it is taken). `--no-open` prints the address without opening the browser.
+- For a window with no tabs or address bar, open the address in your browser's app mode, for example `google-chrome --app=http://127.0.0.1:8765/`.
+
 - It has no "this session" row and no `/pulse brief`: those belong to a session.
 
 A mod cannot open a system window itself, so `/pulse window` only shows the command; it starts nothing.
@@ -125,7 +140,7 @@ The requests the digest is built from stay in memory only.
 | A digest of this session: what you typed in your last 8 requests (each cut to 240 characters), how each ended, the first line of each answer, and the goal so far. No tool input, no file contents, no full answers, nothing of other sessions. | Haiku, through this session's own Anthropic client. | About 3 seconds after each answer, while `summaries` is `on`. |
 | The other sessions' status lines (name, project folder, state, times, status words, goal, current step, last result, question). | Claude, in this session, as one prompt. | Only when you run `/pulse brief`. |
 
-There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.py`) is a separate program you start yourself; it only reads the status files. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
+There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.py`) is a separate program you start yourself; it only reads the status files, and with `--web` it serves the board to this computer alone. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
 
 ## Limits
 
