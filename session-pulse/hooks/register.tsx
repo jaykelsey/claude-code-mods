@@ -743,7 +743,7 @@ export const register: Register = (on, options) => {
       // A mod cannot open a window of the system's. The board's own program can run in one: it reads
       // the status files and needs no session. This only says how to start it; nothing is run.
       return {
-        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nAdd --web to see it as a page in a browser window, served to this computer only. It reads the status files every 2 seconds and writes nothing. q quits; --bell rings when a session starts to wait on you.`,
+        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nAdd --web to see it as a page of tiles in a browser window, served to this computer only: each tile also shows what Claude last said in that session (read from the end of its transcript; --no-transcripts turns that off), and you can rename, annotate, pin, hide and reorder tiles (kept in ~/.claude/session-pulse/board-edits.json). It reads every 2 seconds and never writes a status file. q quits; --bell rings when a session starts to wait on you.`,
         isTextDisplayOnly: true,
       }
     }
