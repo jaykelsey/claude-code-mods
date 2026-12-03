@@ -3,7 +3,10 @@
 
 It needs no Claude Code session: it reads the status files the sessions write
 (~/.claude/session-pulse/live), draws them every two seconds, and writes nothing:
-no file, no network, no model call. Python 3.8 or later, standard library only.
+no file, no model call, nothing sent out. Python 3.8 or later, standard library only.
+
+With --web the same board is a page in a browser window: the program serves it on
+127.0.0.1 only, to this computer alone, and the page asks it for the board every two seconds.
 
 The rows, their order, their words and the avatars follow the mod's own code
 (hooks/model.ts, hooks/story.ts, hooks/avatar.ts, hooks/look.ts). A change to
@@ -20,13 +23,19 @@ import time
 HELP = """pulse-watch: the session-pulse board in its own terminal window.
 
   python3 pulse-watch.py [--once] [--bell] [--no-color] [--dir <folder>]
+  python3 pulse-watch.py --web [--port <number>] [--no-open] [--dir <folder>]
 
+  --web        show the board in a browser window instead: a page served to this computer only
+               (127.0.0.1), opened in your browser. Ctrl+C here stops it.
+  --port       the port for --web (default 8765; the next free one if it is taken)
+  --no-open    with --web: print the address and do not open the browser
   --once       print the board once and exit
   --bell       ring the terminal bell when another session starts to wait on you
   --no-color   plain text, no avatars (also when NO_COLOR is set or the output is not a terminal)
   --dir        the folder of status files (default: ~/.claude/session-pulse/live)
 
-Keys: q or Ctrl+C quits. It only reads the status files; it writes and sends nothing."""
+Keys: q or Ctrl+C quits. It only reads the status files; it writes and sends nothing.
+With --web it answers requests from this computer alone, and still sends nothing out."""
 
 REFRESH_S = 2.0
 # A status file is a few hundred bytes: anything much larger is not one.
@@ -370,6 +379,248 @@ def title_safe(text):
 
 
 # ---------------------------------------------------------------------------
+# The board in a browser window (--web)
+# ---------------------------------------------------------------------------
+
+HEAD_WIDTH = 16
+# The companion's head (hooks/avatar.ts): 16 across, 12 down.
+HEAD_ROWS = (".....PPPPPP.....", "...PhhhhhhhhP...", "..PhhHHhhhhhhP..", ".PhhHhhhhhhhhhP.", ".PhhhhsssshhhhP.", ".PhhsssssssshhP.",
+             "pphsssssssssshpp", "pphsssssssssshpp", "ppsbssssssssbspp", "...ssssssssss...", "....ssssssss....", "......SSSS......")
+SMILE = ((6, 9, 1, 1), (7, 10, 2, 1), (9, 9, 1, 1))
+# The face of each state, as (x, y, width, height) in the eye colour.
+FACE = {
+    "needs": ((5, 6, 1, 2), (10, 6, 1, 2)) + SMILE,
+    "working": ((6, 6, 1, 2), (11, 6, 1, 2)) + SMILE,
+    "ready": ((4, 7, 1, 1), (5, 6, 1, 1), (6, 7, 1, 1), (9, 7, 1, 1), (10, 6, 1, 1), (11, 7, 1, 1)) + SMILE,
+    "failed": ((4, 5, 1, 1), (5, 6, 1, 1), (4, 7, 1, 1), (11, 5, 1, 1), (10, 6, 1, 1), (11, 7, 1, 1), (7, 9, 2, 1), (6, 10, 1, 1), (9, 10, 1, 1)),
+    "idle": ((5, 6, 1, 2), (10, 6, 1, 2)) + SMILE,
+    "offline": ((4, 7, 2, 1), (10, 7, 2, 1), (7, 10, 2, 1)),
+}
+
+
+def head_svg(session_id, state):
+    """A session's avatar as an SVG image: the companion's head with the face of the state. Only sprite pixels and colours go in."""
+    colors = avatar_colors(session_id, state)
+    grid = [[colors.get(letter) for letter in row] for row in HEAD_ROWS]
+    for x, y, width, height in FACE[state]:
+        for row in range(y, y + height):
+            for col in range(x, x + width):
+                grid[row][col] = colors["e"]
+    rects = []
+    for y, row in enumerate(grid):
+        x = 0
+        while x < HEAD_WIDTH:
+            color = row[x]
+            end = x + 1
+            while end < HEAD_WIDTH and row[end] == color:
+                end += 1
+            if color is not None:
+                rects.append('<rect x="%d" y="%d" width="%d" height="1" fill="%s"/>' % (x, y, end - x, color))
+            x = end
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">%s</svg>' % "".join(rects)
+
+
+def board_data(files, now, clock=""):
+    """The board for the page: every session in the board's order, with its words, its lines and its avatar."""
+    seen = set()
+    listed = []
+    for file in files:
+        if file["closed"] or file["id"] in seen or now - file["beat"] >= STALE_MS:
+            continue
+        seen.add(file["id"])
+        listed.append(row_of(file, now))
+    ordered = sort_rows(listed)
+    counts = {state: 0 for state in ORDER}
+    for row in ordered:
+        counts[row["state"]] += 1
+    words = counts_words(counts)
+    if counts["needs"] > 0:
+        title = "▲ %d %s · Sessions" % (counts["needs"], state_word("needs", counts["needs"]))
+    else:
+        title = "Sessions · " + re.sub("[▲◐✓✕] ", "", words)
+    return {
+        "title": title,
+        "counts": words,
+        "needs": counts["needs"],
+        "clock": clock,
+        "rows": [{"title": row["title"], "state": row["state"], "glyph": GLYPH[row["state"]], "words": row["words"], "time": row["time"],
+                  "details": [list(detail) for detail in details_of(row)], "avatar": head_svg(row["id"], row["state"])} for row in ordered],
+    }
+
+
+PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sessions</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f5f2; --card: #ffffff; --ink: #1d1c1a; --dim: #6f6c66; --line: #e4e1da;
+  --needs: #a15c00; --working: #1f5fbf; --ready: #1e7a3c; --failed: #b3261e; --needs-bg: #fff4dc; }
+@media (prefers-color-scheme: dark) { :root { --bg: #16171b; --card: #1f2126; --ink: #ecebe7; --dim: #9a9892; --line: #2e3138;
+  --needs: #f5b83d; --working: #7fb2ff; --ready: #6fd08c; --failed: #ff8a80; --needs-bg: #33290f; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 20px 16px 32px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 14px; }
+h1 { font-size: 18px; margin: 0; }
+#counts { color: var(--dim); }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+li { display: flex; gap: 12px; align-items: flex-start; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+li.needs { border-color: var(--needs); background: var(--needs-bg); }
+li.idle, li.offline { padding-top: 7px; padding-bottom: 7px; align-items: center; }
+li.offline { opacity: .6; }
+img { width: 56px; height: 42px; flex: none; image-rendering: pixelated; }
+li.idle img, li.offline img { width: 32px; height: 24px; }
+.body { min-width: 0; flex: 1; }
+.top { display: flex; flex-wrap: wrap; gap: 0 10px; align-items: baseline; }
+.name { font-weight: 600; min-width: 0; flex: 1 1 7em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status { color: var(--dim); min-width: 0; overflow-wrap: anywhere; }
+.glyph { flex: none; width: 1.1em; text-align: center; color: var(--dim); }
+.needs .glyph, .needs .status { color: var(--needs); } .working .glyph { color: var(--working); }
+.ready .glyph { color: var(--ready); } .failed .glyph, .failed .status { color: var(--failed); }
+.needs .status, .failed .status { font-weight: 600; }
+.detail { display: flex; gap: 8px; color: var(--dim); margin-top: 1px; }
+.detail b { font-weight: 400; flex: none; width: 2.6em; }
+.detail span { min-width: 0; overflow-wrap: anywhere; }
+.detail.Goal span { color: var(--ink); } .detail.Asks span { color: var(--needs); font-weight: 600; }
+#empty, footer { color: var(--dim); } footer { margin-top: 14px; font-size: 13px; }
+#lost { color: var(--failed); }
+</style>
+</head>
+<body>
+<main>
+<header><h1>Sessions</h1><span id="counts"></span></header>
+<p id="empty" hidden>No session on this machine right now.</p>
+<ul id="rows"></ul>
+<footer><span id="clock"></span><span id="lost" hidden> · The board's program has stopped. Start it again to see new changes.</span></footer>
+</main>
+<script>
+const el = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = text; return node; };
+function draw(board) {
+  document.title = board.title;
+  document.getElementById('counts').textContent = board.counts;
+  document.getElementById('clock').textContent = 'Updated ' + board.clock;
+  document.getElementById('empty').hidden = board.rows.length > 0;
+  const list = document.getElementById('rows');
+  const items = board.rows.map(row => {
+    const item = el('li', row.state);
+    const face = el('img');
+    face.alt = '';
+    face.src = 'data:image/svg+xml,' + encodeURIComponent(row.avatar);
+    const body = el('div', 'body');
+    const top = el('div', 'top');
+    top.append(el('span', 'glyph', row.glyph), el('span', 'name', row.title), el('span', 'status', row.words + ' ' + row.time));
+    body.append(top);
+    for (const [label, text] of row.details) {
+      const line = el('div', 'detail ' + label);
+      line.append(el('b', '', label), el('span', '', text));
+      body.append(line);
+    }
+    item.append(face, body);
+    return item;
+  });
+  list.replaceChildren(...items);
+}
+async function look() {
+  try {
+    const reply = await fetch('board.json', { cache: 'no-store' });
+    if (!reply.ok) throw new Error(String(reply.status));
+    draw(await reply.json());
+    document.getElementById('lost').hidden = true;
+  } catch (error) {
+    document.getElementById('lost').hidden = false;
+  }
+}
+look();
+setInterval(look, 2000);
+</script>
+</body>
+</html>
+"""
+
+WEB_PORT = 8765
+# What the page may load: its own style and script, images it builds itself, and this program.
+PAGE_POLICY = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+
+
+def is_own_host(host, port):
+    """Whether a request names this program as this computer does: a page on another site that points a name here does not."""
+    return host in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+
+
+def make_server(folder, port):
+    """The page's server on 127.0.0.1, at `port` or the next free one of ten. It answers the page and the board, and nothing else."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "pulse-watch"
+        sys_version = ""
+
+        def answer(self, status, kind, body):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", PAGE_POLICY)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def do_GET(self):
+            if not is_own_host(self.headers.get("Host", ""), self.server.server_address[1]):
+                self.answer(403, "text/plain; charset=utf-8", "This board answers this computer only.\n")
+            elif self.path == "/":
+                self.answer(200, "text/html; charset=utf-8", PAGE)
+            elif self.path == "/board.json":
+                now = time.time() * 1000
+                self.answer(200, "application/json; charset=utf-8", json.dumps(board_data(read_files(folder, now), now, time.strftime("%H:%M:%S"))))
+            else:
+                self.answer(404, "text/plain; charset=utf-8", "Not found.\n")
+
+        do_HEAD = do_GET
+
+        def log_message(self, *_):
+            # A request every two seconds: nothing worth a line.
+            pass
+
+    last = None
+    for at in range(port, port + 10):
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", at), Handler)
+        except OSError as error:
+            last = error
+    raise last
+
+
+def serve(folder, port, is_opening):
+    try:
+        server = make_server(folder, port)
+    except OSError as error:
+        sys.stderr.write("pulse-watch: no free port from %d to %d (%s). Try --port with another number.\n" % (port, port + 9, error))
+        return 1
+    address = "http://127.0.0.1:%d/" % server.server_address[1]
+    print("The board is at %s (this computer only). Ctrl+C stops it." % address, flush=True)
+    if is_opening:
+        try:
+            import webbrowser
+            webbrowser.open(address)
+        except Exception:
+            # No browser to open: the address above is enough.
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # The program
 # ---------------------------------------------------------------------------
 
@@ -462,6 +713,17 @@ def main(argv):
     folder = os.path.join(os.path.expanduser("~"), ".claude", "session-pulse", "live")
     if "--dir" in argv and argv.index("--dir") + 1 < len(argv):
         folder = argv[argv.index("--dir") + 1]
+    if "--web" in argv:
+        port = WEB_PORT
+        if "--port" in argv and argv.index("--port") + 1 < len(argv):
+            try:
+                port = int(argv[argv.index("--port") + 1])
+            except ValueError:
+                port = -1
+            if not 1024 <= port <= 65525:
+                sys.stderr.write("pulse-watch: --port takes a number from 1024 to 65525.\n")
+                return 2
+        return serve(folder, port, "--no-open" not in argv)
     is_once = "--once" in argv
     has_bell = "--bell" in argv
     is_terminal = sys.stdout.isatty()

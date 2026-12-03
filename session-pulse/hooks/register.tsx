@@ -743,7 +743,7 @@ export const register: Register = (on, options) => {
       // A mod cannot open a window of the system's. The board's own program can run in one: it reads
       // the status files and needs no session. This only says how to start it; nothing is run.
       return {
-        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nIt reads the status files every 2 seconds and writes nothing. q quits; --bell rings when a session starts to wait on you.`,
+        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nAdd --web to see it as a page in a browser window, served to this computer only. It reads the status files every 2 seconds and writes nothing. q quits; --bell rings when a session starts to wait on you.`,
         isTextDisplayOnly: true,
       }
     }
