@@ -46,6 +46,12 @@ The latest update replaces the one before it. A workflow agent starting sets it 
 
 There is no finish time on the tool result. When a job starts, and `estimate` is `on`, the companion asks Haiku once how many minutes are left. Until the reply the line is `estimating…`. After it, the minutes count down (`about 25m left`, then `about 15m left`). At zero, with the job still going, `past the estimate`. If Haiku is blocked or the call fails, the line stays `no estimate`. No larger model is asked, and the question is not asked again. A kill deadline on the call, when it had one, is separate: `stops by 30m`. Elapsed time stays too (`running 14m`).
 
+## Each session's own companion
+
+The companion's hair, hoodie, headphones and skin are picked from the session id, so each session has its own: 1,536 looks, and the same session always gets the same one, on every surface and after a resume. The pose, the room and the monitor are the same for everyone. Two sessions can land on the same look; with a handful open it is unlikely.
+
+[session-pulse](../session-pulse/) draws the same head beside each session on its board, from the same id, so the avatar you see there is the companion you see in that session. `hooks/look.ts` is the one place the colours come from, and session-pulse carries a copy of it.
+
 The language comes from the file's extension or the program's name. The database comes from the client program (`snowsql`, `bq`, `psql`), the client library a script imports (`snowflake.connector`, `google.cloud.bigquery`, `snowflake-sdk`, `@google-cloud/bigquery`), or the MCP server's name. A database other than Snowflake and BigQuery gets a plain drum.
 
 Subagents' turns and tool calls never change the scene: the companion is the main session. It shows `Delegating` while helpers run and the main session does nothing else. [agent-radar](../agent-radar/) draws each subagent.
@@ -86,7 +92,7 @@ It keeps four things in the session's state, and only while they are current:
 
 Once per job, when `estimate` is `on`, it calls `$.model.complete` on Haiku (`effort: low`, at most 200 tokens, an 8 second limit). The prompt is the job's name plus the command with a leading `KEY=value` left out and cut to 400 characters, or a workflow's name and summary. Not the script, not the output, not the transcript. The call does not hold up the tool that started the job. It counts toward the session's `/cost` as `plugin_model_complete`. A failure leaves `no estimate`. No second try, and no other model.
 
-It reads and writes no file, uses no store and starts no process. Its engine calls are `$.clock.after`, `$.clock.now`, `$.command.register`, `$.model.complete`, `$.state.get`, `$.state.set`, `$.ui.open` and `$.ui.resolve`. `hooks/privacy.test.ts` drives a whole session and fails if the mod makes any other call. A session with no background job makes no model call.
+It reads and writes no file, uses no store and starts no process. Its engine calls are `$.clock.after`, `$.clock.now`, `$.command.register`, `$.model.complete`, `$.session.id`, `$.state.get`, `$.state.set`, `$.ui.open` and `$.ui.resolve`. The session id is hashed once at a start to pick the companion's colours and is kept nowhere. `hooks/privacy.test.ts` drives a whole session and fails if the mod makes any other call. A session with no background job makes no model call.
 
 A subagent's stream is passed through unread.
 
@@ -116,7 +122,8 @@ npx tsx companion/art/render.ts
 - `hooks/draw.ts`: the scene as SVG and as terminal cells, the pane's layout and the bubble's words (pure)
 - `hooks/register.tsx`: the hooks
 - `hooks/testkit.ts`: a stand-in engine and a hand clock for the tests
-- `hooks/*.test.ts`: 160 tests
+- `hooks/look.ts`: the colours a session's companion wears, from its id (pure). session-pulse has a copy. A change belongs in both.
+- `hooks/*.test.ts`: 165 tests
 
 ## Check
 

@@ -9,8 +9,8 @@ import { DONE_MS, HOLD_MS, STICKY_MS, SUBJECT_CHARS, TAIL_CHARS, WAIT_DELAY_MS }
 import { SURFACES, answer, callTool, endTurn, engine, labelOf, mountPane, paneTexts, startSession, startTurn, step, thinking, toolInput, toolStart, written } from './testkit'
 import type { World } from './testkit'
 
-/** The engine calls the mod makes: the clock, its own command, its own state, opening its pane, and one completion. */
-const ALLOWED = new Set(['clock.now', 'clock.after', 'command.register', 'state.get', 'state.set', 'ui.open', 'model.complete'])
+/** The engine calls the mod makes: the clock, its own command, its own state, opening its pane, one completion, and the session id (hashed to pick the companion's colours, kept nowhere). */
+const ALLOWED = new Set(['clock.now', 'clock.after', 'command.register', 'state.get', 'state.set', 'ui.open', 'model.complete', 'session.id'])
 
 /** Every call a mod can make on the engine, as Claude Code 2.1.334 lists them. */
 const CALLS = [
@@ -163,7 +163,7 @@ describe('what leaves the session', () => {
   test('the allowlist is the list of calls the hooks make, no longer', () => {
     // `plugin validate` prints the same list from the code; this keeps the test's copy honest.
     expect([...ALLOWED].every(op => (CALLS as readonly string[]).includes(op))).toBe(true)
-    expect(ALLOWED.size).toBe(7)
+    expect(ALLOWED.size).toBe(8)
   })
 })
 

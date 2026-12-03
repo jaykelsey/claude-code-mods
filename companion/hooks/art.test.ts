@@ -26,6 +26,7 @@ import {
   sceneSvg,
 } from './draw'
 import type { Scene } from './draw'
+import { DEFAULT_LOOK, LOOKS, lookOf } from './look'
 import { colorAt } from './pixels'
 import { decode } from './pixels.test'
 import { ARMS, BODY, DATABASE_AT, DATABASE_GLYPH, EYES, FONT, GLYPH, LANGUAGE_TILE, MONITOR, MOUTH, PALETTE, PERSON, POSES, ROOM, SCREEN } from './sprites'
@@ -219,6 +220,45 @@ describe('the picture as SVG', () => {
       'The companion at its desk. Writing Python for Snowflake: load.py. On its screen: Python and Snowflake.',
     )
     expect(sceneAlt({ label: 'Thinking', badges: [] })).toBe('The companion at its desk. Thinking.')
+  })
+})
+
+describe("a session's look", () => {
+  test('the same id gives the same look, and no id gives the companion as first drawn', () => {
+    expect(lookOf('abc')).toEqual(lookOf('abc'))
+    expect(lookOf(undefined)).toBe(DEFAULT_LOOK)
+    expect(lookOf('')).toBe(DEFAULT_LOOK)
+    expect(DEFAULT_LOOK.colors).toEqual({ h: PALETTE.h, H: PALETTE.H, c: PALETTE.c, C: PALETTE.C, p: PALETTE.p, s: PALETTE.s, S: PALETTE.S, b: PALETTE.b })
+    expect(sceneSvg(scene('idle'), DEFAULT_LOOK)).toBe(sceneSvg(scene('idle')))
+  })
+
+  // session-pulse/hooks/avatar.test.ts pins the same value: a change to look.ts in one mod alone fails one of the two.
+  test('one id, written out: the look session-pulse draws for it too', () => {
+    expect(lookOf('0199f2c4-7b1e-7c3a-9d2f-000000000001')).toEqual({ key: '5.6.5.0', colors: { h: '#5a5f6e', H: '#9aa1b3', c: '#4fb8b8', C: '#338a8a', p: '#f4f4f5', s: '#eab890', S: '#c98e69', b: '#e79a8a' } })
+  })
+
+  test('ids spread over the looks: a hundred sessions wear at least ninety', () => {
+    const keys = new Set(Array.from({ length: 100 }, (_, at) => lookOf(`0199f2c4-7b1e-7c3a-9d2f-${String(at).padStart(12, '0')}`).key))
+    expect(LOOKS).toBe(1536)
+    expect(keys.size >= 90, String(keys.size)).toBe(true)
+  })
+
+  test('a look changes only the hair, the hoodie, the headphones and the skin, in every color it names', () => {
+    const look = lookOf('some-session')
+    for (const [letter, color] of Object.entries(look.colors)) {
+      expect('hHcCpsSb'.includes(letter), letter).toBe(true)
+      expect(/^#[0-9a-f]{6}$/.test(color), color).toBe(true)
+    }
+    const other = ['a', 'b', 'c', 'd'].map(lookOf).find(one => one.colors.c !== DEFAULT_LOOK.colors.c)
+    expect(other).toBeDefined()
+    if (other === undefined) return
+    const worn = colorsOf(paintScene(scene('idle'), 0, other))
+    expect(worn.has(other.colors.c ?? '')).toBe(true)
+    expect(worn.has(PALETTE.c ?? '')).toBe(false)
+    // The room and the monitor are the same for everyone.
+    expect(worn.has(ROOM.wall)).toBe(true)
+    expect(headSvg('idle', other)).not.toBe(headSvg('idle'))
+    expect(sceneCells(scene('idle'), other)).not.toBe(sceneCells(scene('idle')))
   })
 })
 

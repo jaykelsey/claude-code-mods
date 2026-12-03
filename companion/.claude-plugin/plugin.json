@@ -1,7 +1,7 @@
 {
   "name": "companion",
-  "version": "0.2.0",
-  "description": "A pixel companion that shows what Claude is doing right now, in plain words: thinking (with a thought bubble of Claude's own thinking), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A background command, monitor or workflow stays on screen with its latest update and a time left. A one-line row above the prompt and a /companion pane, on the terminal, the desktop app and VS Code, with or without subagents. Reads the session's thinking text and tool inputs in memory to pick the scene, and keeps the activity sentence, the badge names, the running jobs and the last few lines of thinking in the session's state. Reads and writes no file and uses no store. Asks Haiku once per background job how long it has left, and sends nothing else out.",
+  "version": "0.3.0",
+  "description": "A pixel companion that shows what Claude is doing right now, in plain words: thinking (with a thought bubble of Claude's own thinking), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A background command, monitor or workflow stays on screen with its latest update and a time left. Each session's companion has its own hair, hoodie, headphones and skin, picked from the session id, and session-pulse draws the same head on its board. A one-line row above the prompt and a /companion pane, on the terminal, the desktop app and VS Code, with or without subagents. Reads the session's thinking text and tool inputs in memory to pick the scene, and keeps the activity sentence, the badge names, the running jobs and the last few lines of thinking in the session's state. Reads and writes no file and uses no store. Asks Haiku once per background job how long it has left, and sends nothing else out.",
   "author": {
     "name": "jaykelsey"
   },

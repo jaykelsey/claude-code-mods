@@ -6,6 +6,8 @@ A one-line band above the prompt counts the other sessions and names the one tha
 
 ## The board
 
+![The board in a terminal, with each session's avatar](docs/board.png)
+
 `/pulse` opens it. Sessions that wait on you come first, then working, failed, ready, idle and offline. Every other session that needs you, works, is ready or failed gets a row. Idle and offline ones fill the board up to 8 rows, and the rest are counted in one line.
 
 ```
@@ -27,6 +29,15 @@ Under each row that needs you, works, is ready or failed:
 - Then one of: **Asks**, the question it waits on (only for a question Claude asks with its question tool; a permission prompt shows as "Approve Bash" in the status); **Now**, the current step, while it works; **Last**, the first line of its last answer, once it is ready.
 
 Idle and offline sessions stay one line.
+
+### Avatars
+
+Left of each session is its avatar: the head of that session's [companion](../companion/), in the hair, hoodie, headphones and skin the companion mod picks from the same session id. A session that runs both mods shows the same character in its companion pane and on every board. A session without the companion mod still gets its avatar, since the board draws it from the id alone.
+
+- In the terminal the avatar is as tall as the session's lines: a small head and hoodie over three lines, the hair and eyes on a one-line row. An offline session is greyed, with its eyes closed.
+- On the desktop app and VS Code it is the companion's head as an image, with the face of the state: a smile while it waits on you, eyes on the monitor while it works, happy eyes when ready, a wince when it failed.
+- A pane narrower than 48 columns shows no avatars, so the names and the status keep their room.
+- There are 1,536 looks. Two sessions can land on the same one.
 
 ## Commands
 

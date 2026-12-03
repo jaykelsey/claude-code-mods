@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { HOLD_MS, STICKY_MS } from './activity'
-import { ART, sceneAlt, sceneSvg } from './draw'
+import { ART, headSvg, sceneAlt, sceneCells, sceneSvg } from './draw'
+import { DEFAULT_LOOK, lookOf } from './look'
 import { FLUSH_MS } from './register'
 import { PANE_PROPS, SURFACES, callTool, endTurn, engine, mountPane, paneTexts, startSession, startTurn, step, thinking, toolInput, toolStart, written } from './testkit'
 
@@ -181,5 +182,23 @@ describe('the pane', () => {
       async () => expect((await ui.find({ type: 'Svg' }))?.props.source).toBe(sceneSvg({ activity: 'querying', badges: ['sql', 'bigquery'], isThinking: false })),
     ])
     await ui.unmount()
+  })
+
+  test("the companion wears its session's look, in the pane and in the row, and the default with no id", async ($, on) => {
+    engine($, on)
+    // An id whose look is not the default, so the test tells the two apart.
+    const id = ['session-a', 'session-b', 'session-c', 'session-d'].find(one => lookOf(one).key !== DEFAULT_LOOK.key) ?? ''
+    expect(id).not.toBe('')
+    on('session.id', () => ({ value: id }))
+    await startSession($, { surface: 'desktop' })
+    const pane = await mountPane($, 'desktop')
+    expect((await pane.find({ type: 'Svg' }))?.props.source).toBe(sceneSvg(IDLE_SCENE, lookOf(id)))
+    expect((await pane.find({ type: 'Svg' }))?.props.source).not.toBe(sceneSvg(IDLE_SCENE))
+    await pane.unmount()
+    const band = await $.ui.mount({ plugin: 'companion', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 6, bodyColumns: 80, scroll: { offset: 0, bodyRows: 5 }, view: {} } } as never)
+    expect((await band.find({ type: 'Svg' }))?.props.source).toBe(headSvg('idle', lookOf(id)))
+    await band.unmount()
+    const terminal = await mountPane($, 'terminal')
+    expect((await terminal.find({ type: 'Raster', key: 'scene' }))?.props.cells).toBe(sceneCells(IDLE_SCENE, lookOf(id)).cells)
   })
 })

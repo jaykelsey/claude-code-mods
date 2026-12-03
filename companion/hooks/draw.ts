@@ -3,6 +3,8 @@
 
 import type { Activity, Badge, Database, Job, Language, Now } from '../types'
 import { BADGE_NAME, MAX_JOBS, bubbleLines } from './activity'
+import { DEFAULT_LOOK } from './look'
+import type { Look } from './look'
 import { createCanvas, drawSprite, fillRect, setPixel, svgPaths, toCells } from './pixels'
 import type { Canvas, RasterFrame } from './pixels'
 import { ARMS, BODY, DATABASE_AT, DATABASE_GLYPH, EYES, FONT, GLYPH, LANGUAGE_TILE, MONITOR, MOUTH, PALETTE, PERSON, POSES, ROOM, SCREEN } from './sprites'
@@ -53,8 +55,13 @@ const LANGUAGES: ReadonlySet<string> = new Set(Object.keys(LANGUAGE_TILE))
 export const languageOf = (badges: readonly Badge[]): Language | undefined => badges.find((badge): badge is Language => LANGUAGES.has(badge))
 export const databaseOf = (badges: readonly Badge[]): Database | undefined => badges.find((badge): badge is Database => !LANGUAGES.has(badge))
 
-function strokes(canvas: Canvas, list: readonly Stroke[]): void {
-  for (const [x, y, width, height, color] of list) fillRect(canvas, PERSON.x + x, PERSON.y + y, width, height, PALETTE[color] ?? color)
+/** The sprite colours for a look: the palette, with the look's hair, hoodie, headphones and skin. */
+export function paletteOf(look: Look = DEFAULT_LOOK): Readonly<Record<string, string>> {
+  return look === DEFAULT_LOOK ? PALETTE : { ...PALETTE, ...look.colors }
+}
+
+function strokes(canvas: Canvas, list: readonly Stroke[], colors: Readonly<Record<string, string>> = PALETTE): void {
+  for (const [x, y, width, height, color] of list) fillRect(canvas, PERSON.x + x, PERSON.y + y, width, height, colors[color] ?? color)
 }
 
 /** A text in the badge font, its top left at (x, y). */
@@ -103,15 +110,15 @@ function paintDatabase(canvas: Canvas, database: Database, frame: 0 | 1): void {
   setPixel(canvas, DATABASE_AT.x + 3, DATABASE_AT.y + 7, frame === 0 ? glyph.ink : ROOM.wall)
 }
 
-function paintPerson(canvas: Canvas, scene: Scene, frame: 0 | 1): void {
+function paintPerson(canvas: Canvas, scene: Scene, frame: 0 | 1, colors: Readonly<Record<string, string>>): void {
   const pose = POSES[scene.activity]
-  drawSprite(canvas, PERSON.x, PERSON.y, BODY, PALETTE)
-  strokes(canvas, EYES[pose.eyes[frame]])
-  strokes(canvas, MOUTH[pose.mouth[frame]])
+  drawSprite(canvas, PERSON.x, PERSON.y, BODY, colors)
+  strokes(canvas, EYES[pose.eyes[frame]], colors)
+  strokes(canvas, MOUTH[pose.mouth[frame]], colors)
   // The keyboard sits on the desk in front of the hoodie; the hands come down onto it.
   fillRect(canvas, PERSON.x + 5, DESK_Y - 2, 10, 1, ROOM.keys)
   fillRect(canvas, PERSON.x + 5, DESK_Y - 1, 10, 1, ROOM.keyboard)
-  strokes(canvas, ARMS[pose.arms[frame]])
+  strokes(canvas, ARMS[pose.arms[frame]], colors)
 }
 
 function paintExtras(canvas: Canvas, scene: Scene, frame: 0 | 1): void {
@@ -133,14 +140,14 @@ function paintExtras(canvas: Canvas, scene: Scene, frame: 0 | 1): void {
   }
 }
 
-/** One frame of the picture. */
-export function paintScene(scene: Scene, frame: 0 | 1): Canvas {
+/** One frame of the picture. The look is the session's: its companion's hair, hoodie, headphones and skin. */
+export function paintScene(scene: Scene, frame: 0 | 1, look: Look = DEFAULT_LOOK): Canvas {
   const canvas = createCanvas(ART.width, ART.height)
   paintRoom(canvas)
   paintMonitor(canvas, scene, frame)
   const database = databaseOf(scene.badges)
   if (database !== undefined && !scene.isThinking) paintDatabase(canvas, database, frame)
-  paintPerson(canvas, scene, frame)
+  paintPerson(canvas, scene, frame, paletteOf(look))
   paintExtras(canvas, scene, frame)
 
   return canvas
@@ -148,7 +155,7 @@ export function paintScene(scene: Scene, frame: 0 | 1): Canvas {
 
 const seconds = (ms: number): string => `${(ms / 1000).toFixed(2).replace(/\.?0+$/, '')}s`
 
-const sceneKey = (scene: Scene): string => `${scene.activity}|${scene.badges.join()}|${scene.isThinking}`
+const sceneKey = (scene: Scene, look: Look): string => `${scene.activity}|${scene.badges.join()}|${scene.isThinking}|${look.key}`
 
 /** A drawing kept by what it shows: the pane redraws at every line of thinking, the picture only when the scene changes. */
 function kept<T>(cache: Map<string, T>, key: string, make: () => T): T {
@@ -170,10 +177,10 @@ const headCache = new Map<string, string>()
  * The picture as an SVG document: the two frames take turns by SMIL, which runs in an image.
  * Under `prefers-reduced-motion` the second frame is never shown.
  */
-export function sceneSvg(scene: Scene): string {
-  return kept(svgCache, sceneKey(scene), () => {
-    const first = svgPaths(paintScene(scene, 0))
-    const second = svgPaths(paintScene(scene, 1))
+export function sceneSvg(scene: Scene, look: Look = DEFAULT_LOOK): string {
+  return kept(svgCache, sceneKey(scene, look), () => {
+    const first = svgPaths(paintScene(scene, 0, look))
+    const second = svgPaths(paintScene(scene, 1, look))
     const dur = seconds(FRAME_MS * 2)
     const frames =
       first === second
@@ -190,22 +197,23 @@ export function sceneSvg(scene: Scene): string {
 }
 
 /** The picture as terminal cells: the first frame, still. */
-export function sceneCells(scene: Scene): RasterFrame {
-  return kept(cellCache, sceneKey(scene), () => toCells(paintScene(scene, 0), [], ROOM.wall))
+export function sceneCells(scene: Scene, look: Look = DEFAULT_LOOK): RasterFrame {
+  return kept(cellCache, sceneKey(scene, look), () => toCells(paintScene(scene, 0, look), [], ROOM.wall))
 }
 
 /** The head alone, for the row above the prompt on desktop and in VS Code: its box in art pixels, and on screen. */
 export const HEAD = { x: PERSON.x + 2, y: 2, width: 16, height: 12, scale: 2 } as const
 
 /** The face of an activity as a small still SVG, on no background. */
-export function headSvg(activity: Activity): string {
-  return kept(headCache, activity, () => {
+export function headSvg(activity: Activity, look: Look = DEFAULT_LOOK): string {
+  return kept(headCache, `${activity}|${look.key}`, () => {
     const pose = POSES[activity]
+    const colors = paletteOf(look)
     const canvas = createCanvas(ART.width, ART.height)
     // Down to the chin: what is below is outside the image.
-    drawSprite(canvas, PERSON.x, PERSON.y, BODY, PALETTE, HEAD.y + HEAD.height)
-    strokes(canvas, EYES[pose.eyes[0]])
-    strokes(canvas, MOUTH[pose.mouth[0]])
+    drawSprite(canvas, PERSON.x, PERSON.y, BODY, colors, HEAD.y + HEAD.height)
+    strokes(canvas, EYES[pose.eyes[0]], colors)
+    strokes(canvas, MOUTH[pose.mouth[0]], colors)
 
     return (
       `<svg xmlns="http://www.w3.org/2000/svg" width="${HEAD.width * HEAD.scale}" height="${HEAD.height * HEAD.scale}" ` +

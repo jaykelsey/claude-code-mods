@@ -28,6 +28,7 @@ import {
   viewOf,
 } from './model'
 import type { Ask, LiveFile } from './model'
+import { AVATAR_MIN_COLUMNS, HEAD, MINI, avatarCells, avatarSvg } from './avatar'
 import { PIN_TOOL, labelOf, pinOutcome } from './register'
 import type { Row } from '../types'
 
@@ -1104,13 +1105,14 @@ describe('what each session is for', () => {
       await $.session.start(begin)
       await $.turn.start({ text: FIRST, turnId: 't1' })
       await world.clock.advance(1000)
+      // `who-`: the session's avatar beside its row and the lines under it.
       expect(await paneKeys($, surface)).toEqual([
-        'row-s1', 'goal-s1', 'now-s1',
-        'row-p2', 'goal-p2', 'asks-p2',
-        'row-p1', 'goal-p1', 'now-p1',
-        'row-p5',
-        'row-p3', 'goal-p3', 'last-p3',
-        'row-p4',
+        'who-s1', 'row-s1', 'goal-s1', 'now-s1',
+        'who-p2', 'row-p2', 'goal-p2', 'asks-p2',
+        'who-p1', 'row-p1', 'goal-p1', 'now-p1',
+        'who-p5', 'row-p5',
+        'who-p3', 'row-p3', 'goal-p3', 'last-p3',
+        'who-p4', 'row-p4',
       ])
       const ui = await $.ui.mount({ plugin: 'session-pulse', surface, component: 'Pane', requestId: 'pulse', props: PANE })
       expect((await ui.find({ type: 'Box', key: 'goal-p2' }))?.text).toBe('GoalMove invoice export to the queue')
@@ -1120,7 +1122,27 @@ describe('what each session is for', () => {
       expect((await ui.find({ type: 'Box', key: 'goal-s1' }))?.text).toBe('GoalMove the invoice export to the new queue.')
       // The row itself is still one line.
       expect((await ui.find({ type: 'Box', key: 'row-p1' }))?.text).not.toContain('Rewrite')
+      // Each session's avatar is its companion's head, as tall as its lines: three for a row with two lines under it, one for a bare row.
+      if (surface === 'terminal') {
+        const faces = await ui.findAll({ type: 'Raster' })
+        expect(faces.map(one => one.props.key)).toEqual(['face-s1', 'face-p2', 'face-p1', 'face-p5', 'face-p3', 'face-p4'])
+        expect((await ui.find({ type: 'Raster', key: 'face-p2' }))?.props).toMatchObject({ columns: MINI.width, rows: 3, cells: avatarCells('p2', 'needs', 3).cells })
+        expect((await ui.find({ type: 'Raster', key: 'face-p5' }))?.props).toMatchObject({ columns: MINI.width, rows: 1, cells: avatarCells('p5', 'working', 1).cells })
+        expect(await ui.find({ type: 'Svg' })).toBeUndefined()
+      } else {
+        const faces = (await ui.findAll({ type: 'Svg' })).map(one => one.props)
+        expect(faces).toHaveLength(6)
+        expect(faces.find(one => one.alt === "Data pipeline's companion")).toMatchObject({ source: avatarSvg('p3', 'ready', 2), width: HEAD.width * 2, height: HEAD.height * 2 })
+        expect(faces.find(one => one.alt === "Old notes's companion")).toMatchObject({ source: avatarSvg('p4', 'idle', 1), width: HEAD.width, height: HEAD.height })
+        expect(await ui.find({ type: 'Raster' })).toBeUndefined()
+      }
       await ui.unmount()
+      // A pane too narrow for them draws the rows as before, with no avatar.
+      const narrow = await $.ui.mount({ plugin: 'session-pulse', surface, component: 'Pane', requestId: 'pulse', props: { ...PANE, bodyColumns: AVATAR_MIN_COLUMNS - 1 } })
+      expect(await narrow.find({ type: surface === 'terminal' ? 'Raster' : 'Svg' })).toBeUndefined()
+      expect(await narrow.find({ type: 'Box', key: 'who-p2' })).toBeUndefined()
+      expect(await narrow.find({ type: 'Box', key: 'row-p2' })).toBeDefined()
+      await narrow.unmount()
     })
   }
 })
