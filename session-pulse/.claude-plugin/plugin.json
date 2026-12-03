@@ -1,11 +1,23 @@
 {
   "name": "session-pulse",
   "version": "0.1.0",
-  "description": "See at a glance which of your sessions needs you, which are working and which are done. A board pane (/pulse) lists every session on this machine with a status mark left of its name (needs you, working, ready, failed, idle, offline), sorted so the ones waiting on you come first, with how long each has waited or run. A one-line band above the prompt counts the other sessions and names the one that has waited longest; it hides when nothing is going on. /pulse next names the session to look at. Optional (/pulse pin on): a session pins itself in the sidebar while it waits on you and unpins after. On disk it keeps one small status file per session in ~/.claude/session-pulse/live (title, status words, tool name, times; no prompt, thinking or answer). Sends nothing out.",
+  "description": "See at a glance which of your sessions needs you, which are working and which are done. A board pane (/pulse) lists every session on this machine with a status mark left of its name (needs you, working, ready, failed, idle, offline), sorted so the ones waiting on you come first, with how long each has waited or run. A one-line band above the prompt counts the other sessions and names the one that has waited longest; it hides when nothing is going on. /pulse next names the session to look at. Optional (/pulse pin on): a session pins itself in the sidebar while it waits on you and unpins after. On disk it keeps one small status file per session in ~/.claude/session-pulse/live (title, status words, tool name, times, and a goal, current step and last result of at most a line each; no whole prompt, thinking or answer). With summaries on (the default), a short digest of the session goes to Haiku after each answer, through the session's own Anthropic client, to write the goal and the current step; nothing else is sent out.",
   "author": {
     "name": "pk-cr"
   },
   "types": "./types/index.d.ts",
+  "userConfig": {
+    "summaries": {
+      "type": "string",
+      "title": "Summaries",
+      "description": "on (default): about 3 seconds after each answer a short digest of the session (what you typed in your latest requests and the first line of each answer) goes to Haiku through this session's own Anthropic client, and the goal and current step it writes show on the board. off: no model call; the goal is your first request, or what you set with /pulse goal.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
+    }
+  },
   "license": "MIT",
   "repository": "https://github.com/pk-cr/claude-code-mods"
 }
