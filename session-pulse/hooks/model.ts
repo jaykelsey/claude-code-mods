@@ -444,6 +444,7 @@ export type PulseArgs =
   | { kind: 'name'; label: string }
   | { kind: 'goal'; mode: 'show' | 'auto' }
   | { kind: 'goal'; mode: 'set'; text: string }
+  | { kind: 'brief' }
   | { kind: 'pin'; mode: 'on' | 'off' | 'test' }
   | { kind: 'help' }
   | { kind: 'bad'; usage: string }
@@ -451,6 +452,7 @@ export type PulseArgs =
 export const USAGE = [
   '/pulse — open the board of sessions',
   '/pulse next — name the session that has waited on you longest',
+  '/pulse brief — ask Claude, in this session, for a briefing on your other sessions',
   '/pulse goal — show the goal of this session; /pulse goal <text> sets your own; /pulse goal auto hands it back to the summaries',
   '/pulse name <label> — what this session is called on the board (empty: the app title)',
   '/pulse pin on|off|test — pin this session in the sidebar while it waits on you',
@@ -463,6 +465,7 @@ export function parseArgs(args: string): PulseArgs {
   if (first === 'next') return { kind: 'next' }
   if (first === 'help') return { kind: 'help' }
   if (first === 'name') return { kind: 'name', label: clean(rest.join(' '), TITLE_CHARS) }
+  if (first === 'brief' && rest.length === 0) return { kind: 'brief' }
   if (first === 'goal') {
     if (rest.length === 0) return { kind: 'goal', mode: 'show' }
     if (rest.length === 1 && rest[0] === 'auto') return { kind: 'goal', mode: 'auto' }

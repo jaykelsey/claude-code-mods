@@ -10,10 +10,13 @@
 // toast), command.register, and, only with `/pulse pin on|test`, one app tool:
 // mcp__ccd_sidebar__set_pinned on "self" (tool.check first, then tool.call when the check does not ask).
 //
-// What leaves this session, and when. The egress tests in hooks/pulse.test.ts hold the module to it:
+// What leaves this session, and when. The egress tests in hooks/pulse.test.ts hold the module to
+// these two:
 //   $.model.complete({ model: 'haiku' })  a short digest after each answer, for the goal and the
 //                                         current step (`summaries`: on). Through this session's
 //                                         own Anthropic client.
+//   $.prompt.submit                       the briefing prompt, to Claude in this session, only
+//                                         when the person runs /pulse brief.
 // No $.http, $.process, $.mcp or other model call.
 
 import { atom, read, update } from 'claude-code'
@@ -55,6 +58,9 @@ import {
   SUMMARY_SYSTEM,
   applySummary,
   beginTurn,
+  briefCounts,
+  briefEntries,
+  buildBriefPrompt,
   buildDigest,
   detailsOf,
   endTurn,
@@ -363,6 +369,23 @@ async function summarize($: EngineInterface): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// The briefing
+// ---------------------------------------------------------------------------
+
+/**
+ * `/pulse brief`: the other sessions' records go to Claude in this session, as one prompt of the
+ * person's, after the command has returned (a prompt sent inside a command would wait on it).
+ */
+async function sendBrief($: EngineInterface, prompt: string): Promise<void> {
+  try {
+    const sent = await $.prompt.submit({ text: prompt, asUser: true })
+    if (sent.drop !== undefined) $.ui.toast(`The briefing was not sent: ${clean(sent.drop, 80) || 'refused'}`)
+  } catch {
+    $.ui.toast('The briefing could not be sent to Claude.')
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Pin while waiting
 // ---------------------------------------------------------------------------
 
@@ -566,7 +589,7 @@ export const register: Register = (on, options) => {
     await guard(() =>
       $.command.register({
         name: 'pulse',
-        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
+        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
       }),
     )
     // No turn runs at a start or a reload: a turn still marked as running is left over.
@@ -734,6 +757,16 @@ export const register: Register = (on, options) => {
       if (asked.mode === 'set') return { text: `This session's goal on the board: "${memory.story.own ?? ''}". /pulse goal auto hands it back.` }
       return { text: hasSummaries ? 'The goal follows the summaries again.' : 'The goal is your first request again (summaries are off).' }
     }
+    if (asked.kind === 'brief') {
+      const now = await $.clock.now()
+      await guard(() => readPeers($, now))
+      const files = [...memory.cache.values()].flatMap(entry => (entry.file === undefined ? [] : [entry.file]))
+      const { entries, left } = briefEntries(files, memory.selfId, now)
+      if (entries.length === 0) return { text: 'No other session on this machine right now: there is nothing to brief you on.', isTextDisplayOnly: true }
+      const prompt = buildBriefPrompt(entries, left)
+      $.clock.after(1, () => void sendBrief($, prompt))
+      return { text: `Asking Claude for a briefing on ${entries.length} other session${entries.length === 1 ? '' : 's'}: ${briefCounts(entries)}.`, isTextDisplayOnly: true }
+    }
     if (asked.mode === 'test') return { text: await pinTest($) }
     const isOn = asked.mode === 'on'
     memory.pin.isOn = isOn
@@ -785,7 +818,7 @@ export const register: Register = (on, options) => {
         {shown.rows.length === 0 && <Text dimColor>No other session on this machine right now.</Text>}
         {shown.rows.flatMap(row => [line(row), ...details(row)])}
         {shown.folded !== '' && <Text dimColor>{shown.folded}</Text>}
-        <Text dimColor>/pulse next names the session that waited longest · {shown.pin}</Text>
+        <Text dimColor>/pulse next names the session that waited longest · /pulse brief asks Claude for a briefing · {shown.pin}</Text>
       </Box>
     )
   })
