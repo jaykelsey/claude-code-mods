@@ -79,10 +79,21 @@ python3 session-pulse/bin/pulse-watch.py --web
 
 ![The board in a browser window](docs/window-web.png)
 
-This opens the board as a page in your browser, at `http://127.0.0.1:8765/`, and keeps it current every 2 seconds. The avatars are the companions' full heads, with the face of each state, and the page follows your light or dark setting. The tab's title says who waits. Ctrl+C in the terminal stops it; the page then says the program has stopped.
+This opens the board as a page in your browser, at `http://127.0.0.1:8765/`, and keeps it current every 2 seconds. Each session is a tile: its avatar (the companion's full head, with the face of its state), its name, status and time, its goal and current step or question, and under those what Claude most recently said in it. The page follows your light or dark setting, and the tab's title says who waits. Ctrl+C in the terminal stops it; the page then says the program has stopped.
+
+**Claude, most recently.** The program reads the end of each session's transcript (`~/.claude/projects/<project>/<session id>.jsonl`, the last 256 KB) and shows the last text Claude wrote on the main thread: up to 700 characters or 12 lines, never a tool call, a tool's output, a helper agent's words or your own. It replaces the one-line "Last" on the tile. A session with no transcript on this computer keeps its lines as they were. `--no-transcripts` turns this off, and the program then reads the status files only.
+
+**Editing a tile.** These are yours and stay on the board; no session reads them, and a session's own title and goal do not change.
+
+- **Edit** gives a tile your own name, your own goal and a note of up to 500 characters. Empty a field to get the session's own back; "Clear my edits" removes them all.
+- **Pin** keeps a tile first. **Hide** takes it off the board and out of the counts; hidden tiles are listed at the foot of the page, where a click brings one back.
+- Drag a tile to put the tiles in your own order. New sessions go after the ones you placed; "Use the board's order" goes back to waiting-first.
+
+Your edits are kept in `~/.claude/session-pulse/board-edits.json`, readable by you alone, and the edits of a session whose status file has been gone for 30 days are dropped. The terminal board and the pane inside Claude Code do not show them.
 
 - The program serves the page from this computer to this computer: it listens on `127.0.0.1` only, so no other machine can reach it, and it turns away a request that does not name `127.0.0.1` or `localhost`. Another user signed in to the same computer could open the address while it runs.
-- It answers two addresses, the page and the board's data, and nothing else. It serves no file from disk, and the page loads nothing from the internet.
+- It answers three addresses, the page, the board's data and the one that takes a tile edit, and nothing else. It serves no file from disk, and the page loads nothing from the internet.
+- A tile edit is taken only from the board's own page: a request from any other site's page is turned away, so a web page you visit cannot change your tiles. A program run by another user of this computer could still send one, as it could read the page. With transcripts on, that page carries the latest text of each session, so on a shared computer consider `--no-transcripts`.
 - `--port <number>` picks another port (the next free one is used if it is taken). `--no-open` prints the address without opening the browser.
 - For a window with no tabs or address bar, open the address in your browser's app mode, for example `google-chrome --app=http://127.0.0.1:8765/`.
 
@@ -140,7 +151,7 @@ The requests the digest is built from stay in memory only.
 | A digest of this session: what you typed in your last 8 requests (each cut to 240 characters), how each ended, the first line of each answer, and the goal so far. No tool input, no file contents, no full answers, nothing of other sessions. | Haiku, through this session's own Anthropic client. | About 3 seconds after each answer, while `summaries` is `on`. |
 | The other sessions' status lines (name, project folder, state, times, status words, goal, current step, last result, question). | Claude, in this session, as one prompt. | Only when you run `/pulse brief`. |
 
-There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.py`) is a separate program you start yourself; it only reads the status files, and with `--web` it serves the board to this computer alone. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
+There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.py`) is a separate program you start yourself; it never writes a status file, and in a terminal it reads nothing else. With `--web` it serves the board to this computer alone, also reads the end of each session's transcript for the tile's latest text (unless `--no-transcripts`), and writes one file, your tile edits, `~/.claude/session-pulse/board-edits.json`. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
 
 ## Limits
 
