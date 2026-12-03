@@ -48,7 +48,7 @@
     {
       "name": "session-pulse",
       "source": "./session-pulse",
-      "description": "A board (/pulse) of every session on this machine: which need you, which are working, which are done. Sends nothing out."
+      "description": "One board (/pulse) for every session on this machine: which need you, which are working, which are done, and each one's goal and current step. /pulse brief asks Claude for a briefing on the others. With summaries on, a short digest of each session goes to Haiku through that session's own client; set summaries to off for no model call."
     },
     {
       "name": "usage-meter",
