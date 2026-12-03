@@ -102,15 +102,19 @@ export function avatarSvg(sessionId: string, state: PulseState, scale: 1 | 2): s
   )
 }
 
+/** The small head as a canvas, `lines` text lines tall (1 to 3): two pixels to a line. */
+export function paintMini(sessionId: string, state: PulseState, lines: number): Canvas {
+  const tall: 1 | 2 | 3 = lines >= 3 ? 3 : lines === 2 ? 2 : 1
+  const rows = MINI_KEPT[tall].map(at => (at === 3 && state === 'offline' ? MINI_ASLEEP : MINI_ROWS[at] ?? ''))
+  const canvas = createCanvas(MINI.width, rows.length)
+  drawSprite(canvas, 0, 0, rows, avatarColors(sessionId, state))
+  return canvas
+}
+
 /** The avatar as terminal cells, `lines` text lines tall (1 to 3). Where nothing is drawn the terminal's own background shows. */
 export function avatarCells(sessionId: string, state: PulseState, lines: number): RasterFrame {
   const tall: 1 | 2 | 3 = lines >= 3 ? 3 : lines === 2 ? 2 : 1
-  return kept(cellCache, `${lookOf(sessionId).key}|${state === 'offline' ? 'offline' : 'on'}|${tall}`, () => {
-    const rows = MINI_KEPT[tall].map(at => (at === 3 && state === 'offline' ? MINI_ASLEEP : MINI_ROWS[at] ?? ''))
-    const canvas = createCanvas(MINI.width, rows.length)
-    drawSprite(canvas, 0, 0, rows, avatarColors(sessionId, state))
-    return cellsOf(canvas)
-  })
+  return kept(cellCache, `${lookOf(sessionId).key}|${state === 'offline' ? 'offline' : 'on'}|${tall}`, () => cellsOf(paintMini(sessionId, state, tall)))
 }
 
 const UPPER_HALF = 0x2580

@@ -569,6 +569,11 @@ export function labelOf(text: string): string | undefined {
 // Drawing
 // ---------------------------------------------------------------------------
 
+/** The command that starts the standalone board, for a mod installed at `root`. */
+export function windowCommand(root: string): string {
+  return `node "${root.replace(/\/+$/, '')}/bin/pulse-watch.mjs"`
+}
+
 function countsLine(view: View): string {
   const parts: string[] = []
   for (const state of ['needs', 'working', 'ready', 'failed'] as const) {
@@ -590,7 +595,7 @@ export const register: Register = (on, options) => {
     await guard(() =>
       $.command.register({
         name: 'pulse',
-        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
+        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse window, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
       }),
     )
     // No turn runs at a start or a reload: a turn still marked as running is left over.
@@ -733,6 +738,14 @@ export const register: Register = (on, options) => {
     if (asked.kind === 'open') {
       await $.ui.open({ id: PANE, title: PANE_TITLE })
       return { text: 'Sessions board opened.' }
+    }
+    if (asked.kind === 'window') {
+      // A mod cannot open a window of the system's. The board's own program can run in one: it reads
+      // the status files and needs no session. This only says how to start it; nothing is run.
+      return {
+        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nIt reads the status files every 2 seconds and writes nothing. q quits; --bell rings when a session starts to wait on you.`,
+        isTextDisplayOnly: true,
+      }
     }
     if (asked.kind === 'next') {
       const need = (await read($, view)).oldestNeed
