@@ -5,12 +5,13 @@
 // the `view` atom when what it shows changed. Times move in whole minutes, so an idle board
 // redraws about once a minute.
 //
-// `$` calls: clock, state, store (`pin` only), session id/root/end, env HOME, fs read/write/list
+// `$` calls: clock, state, store (`pin` only), session id/root/end, env HOME, fs read/write/list/remove
 // of ~/.claude/session-pulse/live only, agent.list, ui (open, resolve, toast), command.register,
-// and, only with `/pulse pin on|test`, one app tool: mcp__ccd_sidebar__set_pinned on "self".
+// and, only with `/pulse pin on|test`, one app tool: mcp__ccd_sidebar__set_pinned on "self"
+// (tool.check first, then tool.call when the check does not ask).
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, FsEntry, Register } from 'claude-code'
+import type { EngineInterface, FsEntry, Register, Timer } from 'claude-code'
 
 import type { Row, View } from '../types'
 import {
@@ -32,6 +33,7 @@ import {
   phaseMoves,
   projectName,
   settled,
+  staleNames,
   statusOf,
   stateWord,
   timeWords,
@@ -91,7 +93,10 @@ type Memory = {
   isDirty: boolean
   cache: Map<string, { size: number; mtimeMs: number; file?: LiveFile }>
   writes: Promise<void>
-  closed: Set<string>
+  /** The session whose end was seen last: it does not beat again unless the process moves on and comes back to it. */
+  ended?: string
+  /** The one tick. A second start cancels the first, so two never run. */
+  ticker?: Timer
   isTicking: boolean
   viewKey: string
   pin: PinMemory
@@ -109,7 +114,6 @@ export function newMemory(): Memory {
     isDirty: true,
     cache: new Map(),
     writes: Promise.resolve(),
-    closed: new Set(),
     isTicking: false,
     viewKey: '',
     pin: { isOn: false, isChosen: false, isPinned: false, isBusy: false },
@@ -119,6 +123,8 @@ export function newMemory(): Memory {
 
 /** Started over at each register (a load or a reload), so nothing outlives the module's own life. */
 let memory = newMemory()
+/** Set only while Pulse's own pin call is under way: any other call of the pin tool is somebody else's. */
+let isOwnPin = false
 
 async function guard(work: () => unknown): Promise<void> {
   try {
@@ -141,16 +147,24 @@ async function liveDir($: EngineInterface): Promise<string | undefined> {
   return liveDirOf(memory.home)
 }
 
-/** Writes this session's own file, after any write before it. It is the one file Pulse writes. */
+/** Writes this session's own file, after any write before it. A beat that comes after the session's end is dropped. */
 function writeOwn($: EngineInterface, dir: string, id: string, text: string, isClosing = false): Promise<void> {
   const name = liveFileName(id)
   if (name === undefined) return memory.writes
   memory.writes = memory.writes
     .then(async () => {
-      if (!isClosing && memory.closed.has(id)) return
+      if (!isClosing && memory.ended === id) return
       await $.fs.write(`${dir}/${name}`, text)
     })
     .catch(() => undefined)
+  return memory.writes
+}
+
+/** Removes this session's own file, after any write before it. A file that is not there costs nothing. */
+function removeOwn($: EngineInterface, dir: string, id: string): Promise<void> {
+  const name = liveFileName(id)
+  if (name === undefined) return memory.writes
+  memory.writes = memory.writes.then(() => $.fs.remove(`${dir}/${name}`)).catch(() => undefined)
   return memory.writes
 }
 
@@ -165,11 +179,8 @@ async function publish($: EngineInterface, status: Status, now: number): Promise
   const dir = await liveDir($)
   if (dir === undefined) return
   const id = await $.session.id()
-  if (liveFileName(id) === undefined || memory.closed.has(id)) return
-  // A /clear goes on under a new id with no end seen: the old file is closed too.
-  const previous = memory.selfId
-  if (previous !== undefined && previous !== id && !memory.closed.has(previous)) await closeFile($, dir, previous, now)
-  memory.selfId = id
+  if (liveFileName(id) === undefined || memory.ended === id) return
+  if (memory.selfId !== id) await moveTo($, dir, id, now)
   const isBusy = status.state === 'needs' || status.state === 'working'
   const every = isBusy ? BUSY_BEAT_MS : IDLE_BEAT_MS
   const print = JSON.stringify([status.state, status.since, status.words, selfTitle(), memory.project])
@@ -194,6 +205,14 @@ async function readPeers($: EngineInterface, now: number): Promise<void> {
   } catch {
     // No folder yet: no session has published.
   }
+  // Files of sessions long gone, a few at a look. Another session may sweep one first: that costs nothing.
+  for (const name of staleNames(entries, own, now)) {
+    try {
+      await $.fs.remove(`${dir}/${name}`)
+    } catch {
+      // Gone already.
+    }
+  }
   const seen = new Set<string>()
   for (const entry of entries) {
     if (!isPeerEntry(entry, own, now)) continue
@@ -201,7 +220,7 @@ async function readPeers($: EngineInterface, now: number): Promise<void> {
     const known = memory.cache.get(entry.name)
     if (known !== undefined && known.size === entry.size && known.mtimeMs === entry.mtimeMs) continue
     try {
-      const file = parseFile(await $.fs.read(`${dir}/${entry.name}`))
+      const file = parseFile(await $.fs.read(`${dir}/${entry.name}`), now)
       // A file caught mid-write reads as broken: it keeps what it said before.
       const isOwnName = file !== undefined && liveFileName(file.id) === entry.name
       memory.cache.set(entry.name, { size: entry.size, mtimeMs: entry.mtimeMs, file: isOwnName ? file : known?.file })
@@ -269,12 +288,24 @@ export function pinOutcome(result: unknown): string | undefined {
   return undefined
 }
 
-/** One pin or unpin of this session. Resolves to why it failed, or undefined. */
+/** Why Pulse stops pinning when the app would put a permission prompt in front of the person for each pin. */
+const PIN_ASKS = 'the app asks before each pin'
+
+/**
+ * One pin or unpin of this session. Resolves to why it failed, or undefined. The permission check
+ * is asked first: a pin that would wait on the person's approval is not called at all.
+ */
 async function setPinned($: EngineInterface, pinned: boolean): Promise<string | undefined> {
+  isOwnPin = true
   try {
-    return pinOutcome(await $.tool.call({ tool: PIN_TOOL, session_id: 'self', pinned }))
+    const input = { session_id: 'self', pinned }
+    const verdict = await $.tool.check({ tool: PIN_TOOL, input })
+    if (verdict.decision === 'ask') return PIN_ASKS
+    return pinOutcome(await $.tool.call({ tool: PIN_TOOL, ...input }))
   } catch (error) {
     return clean(error instanceof Error ? error.message : String(error), 60) || 'the call failed'
+  } finally {
+    isOwnPin = false
   }
 }
 
@@ -315,20 +346,61 @@ async function pinTest($: EngineInterface): Promise<string> {
 // Start, end and the file's own name
 // ---------------------------------------------------------------------------
 
-/** Marks a session's file closed (a mod cannot delete it): readers skip it. It keeps the name for a resume. */
-async function closeFile($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
-  memory.closed.add(id)
+/**
+ * A session that is over leaves the folder: its file is removed. One with a `/pulse name` is left
+ * closed instead, so the name is there for a resume; readers skip a closed file.
+ */
+async function leave($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
+  if (memory.label === undefined) {
+    await removeOwn($, dir, id)
+    return
+  }
   const file = closedFileOf({ id, now, project: memory.project, title: selfTitle() })
-  await writeOwn($, dir, id, JSON.stringify(memory.label === undefined ? file : { ...file, label: memory.label }), true)
+  await writeOwn($, dir, id, JSON.stringify({ ...file, label: memory.label }), true)
+}
+
+/** What Pulse knows of one session only (its app title, its `/pulse name`) goes when that session does. */
+function forget(): void {
+  memory.selfId = undefined
+  memory.title = undefined
+  memory.label = undefined
+  memory.lastPrint = undefined
+  memory.isDirty = true
 }
 
 async function closeLive($: EngineInterface, id: string): Promise<void> {
-  memory.selfId = undefined
-  memory.lastPrint = undefined
-  memory.isDirty = true
+  memory.ended = id
   const dir = await liveDir($)
-  if (dir === undefined) return
-  await closeFile($, dir, id, await $.clock.now())
+  if (dir !== undefined) await leave($, dir, id, await $.clock.now())
+  forget()
+}
+
+/**
+ * The process goes on under another session id (a /clear or a resume; no start fires for it). With
+ * no end seen for the session before, its file leaves here. A `/pulse name` the new session's own
+ * file carries comes back.
+ */
+async function moveTo($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
+  const previous = memory.selfId
+  if (previous !== undefined) {
+    await leave($, dir, previous, now)
+    forget()
+  }
+  memory.selfId = id
+  const label = await savedLabel($, dir, id)
+  if (label !== undefined && memory.label === undefined) memory.label = label
+}
+
+/** The `/pulse name` in a session's own file, if it has one. */
+async function savedLabel($: EngineInterface, dir: string, id: string): Promise<string | undefined> {
+  const name = liveFileName(id)
+  if (name === undefined) return undefined
+  try {
+    return labelOf(await $.fs.read(`${dir}/${name}`))
+  } catch {
+    // A new session: no file yet.
+    return undefined
+  }
 }
 
 /** At the start: the project, the saved pin choice, and a `/pulse name` back from this session's own file. */
@@ -338,16 +410,9 @@ async function startLive($: EngineInterface): Promise<void> {
   if (!memory.pin.isChosen) memory.pin.isOn = saved === true
   const dir = await liveDir($)
   const id = await $.session.id()
-  const name = liveFileName(id)
-  if (dir === undefined || name === undefined) return
+  if (dir === undefined || liveFileName(id) === undefined) return
   memory.selfId = id
-  let before = ''
-  try {
-    before = await $.fs.read(`${dir}/${name}`)
-  } catch {
-    // A new session: no file yet.
-  }
-  const label = labelOf(before)
+  const label = await savedLabel($, dir, id)
   if (label !== undefined && memory.label === undefined) memory.label = label
 }
 
@@ -395,7 +460,8 @@ export const register: Register = on => {
     memory.isDirty = true
     memory.ready = startLive($).catch(() => undefined)
     await guard(() => {
-      $.clock.every(1000, () => {
+      memory.ticker?.cancel()
+      memory.ticker = $.clock.every(1000, () => {
         void tick($)
       })
     })
@@ -425,8 +491,9 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A subagent's turn carries its agent id: it is not this session's.
   on('turn.start', async ($, e, next) => {
-    memory.self = turnBegins(memory.self, e.turnId, await $.clock.now())
+    if (e.agentId === undefined) memory.self = turnBegins(memory.self, e.turnId, await $.clock.now())
     return next(e)
   })
 
@@ -467,7 +534,7 @@ export const register: Register = on => {
   // A question or a plan waits on the person from the moment it opens; any other tool only
   // when the permission check asks (below). Every ask ends when its call returns.
   on('tool.call', async ($, e, next) => {
-    if (e.tool === PIN_TOOL) return next(e)
+    if (isOwnPin && e.tool === PIN_TOOL) return next(e)
     const id = e.tool_use_id
     const kind = QUESTION_TOOLS[e.tool]
     if (kind !== undefined) memory.asks.set(id, { kind, since: await $.clock.now() })
@@ -483,10 +550,10 @@ export const register: Register = on => {
 
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
-    if (e.tool === PIN_TOOL) {
+    if (isOwnPin && e.tool === PIN_TOOL) {
       // Pulse's own pin must never put a dialog in front of the person: an ask here stops pinning.
       if (verdict.decision !== 'ask') return verdict
-      memory.pin.stopped = 'the app asks before each pin'
+      memory.pin.stopped = PIN_ASKS
       memory.pin.isOn = false
       return { decision: 'deny', reason: 'session-pulse does not pin when that needs your approval' }
     }
@@ -518,7 +585,8 @@ export const register: Register = on => {
       const need = (await read($, view)).oldestNeed
       const text = need === null ? 'No other session waits on you.' : `${need.title} needs you: ${need.words} (${need.time}).`
       $.ui.toast(text)
-      return { text }
+      // The words come from another session's file: they are shown to the person and never handed to the model.
+      return { text, isTextDisplayOnly: true }
     }
     if (asked.kind === 'name') {
       memory.label = asked.label === '' ? undefined : asked.label
