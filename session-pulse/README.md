@@ -1,10 +1,100 @@
 # session-pulse
 
-A board of all your sessions with a status mark for each (needs you, working, ready, failed, idle, offline), and a one-line band above the prompt that names the session that has waited longest.
+One board for all your Claude Code sessions on this machine. For each session it shows a status mark (needs you, working, ready, failed, idle, offline), what the session is for, and its current step or last result. Any session can open the board, so any session can be the one you watch the others from. `/pulse brief` asks Claude, in that session, for a written briefing on the others.
+
+A one-line band above the prompt counts the other sessions and names the one that has waited longest. It hides when nothing is going on.
+
+## The board
+
+`/pulse` opens it. Sessions that wait on you come first, then working, failed, ready, idle and offline. Every other session that needs you, works, is ready or failed gets a row. Idle and offline ones fill the board up to 8 rows, and the rest are counted in one line.
+
+```
+Sessions   1 needs you · 1 working · 1 ready
+● Billing API                     Answer a question   6m
+    Goal  Move invoice export to the new queue
+    Asks  Which queue library?
+● Docs site                       Running Edit        2m
+    Goal  Rewrite the install guide
+    Now   Editing quickstart.md
+● Data pipeline                   Ready               11m
+    Goal  Find why the nightly load doubles rows
+    Last  Fixed the join in load.py, tests pass
+```
+
+Under each row that needs you, works, is ready or failed:
+
+- **Goal**: what the whole session is for.
+- Then one of: **Asks**, the question it waits on (only for a question Claude asks with its question tool; a permission prompt shows as "Approve Bash" in the status); **Now**, the current step, while it works; **Last**, the first line of its last answer, once it is ready.
+
+Idle and offline sessions stay one line.
 
 ## Commands
 
-- `/pulse` opens the board. `/pulse next` names the session to look at. `/pulse name <label>` renames this session. `/pulse pin on|off|test` controls optional sidebar pinning while a session waits.
+| Command | What it does |
+| --- | --- |
+| `/pulse` | Opens the board. |
+| `/pulse next` | Names the session that has waited on you longest. |
+| `/pulse brief` | Asks Claude, in this session, for a briefing on your other sessions. |
+| `/pulse goal` | Shows this session's goal and where it is from. |
+| `/pulse goal <text>` | Sets your own goal for this session. Summaries do not replace it. |
+| `/pulse goal auto` | Hands the goal back to the summaries. |
+| `/pulse name <label>` | Renames this session on the board. `/pulse name` alone shows the app title again. |
+| `/pulse pin on\|off\|test` | Optional: the session pins itself in the desktop sidebar while it waits on you. |
+
+## Where the goal comes from
+
+In this order:
+
+1. The goal you set with `/pulse goal <text>`.
+2. The latest summary. About 3 seconds after each answer in the main session, a short digest goes to Haiku, which answers with a goal (at most about 20 words) and the current step. It is asked to keep the goal it gave before unless the work clearly moved on.
+3. The lead sentence of your first request that says what you want. This is what you see before the first summary lands, and all the time with summaries off.
+
+The summary is one call at a time. A call that fails, is refused or answers something unreadable changes nothing and shows no error. A reply that lands after `/clear` is dropped.
+
+When Pulse joins a session that already runs (a resume, a first install), it reads the transcript once, in memory, to rebuild the goal and the last result. No summary runs until the next answer.
+
+## The briefing
+
+`/pulse brief` reads the status file of every other session (all of them, including the idle and offline ones the board folds away; at most 20, the rest are counted), puts them in one prompt and sends it to Claude in the session where you ran the command, as your own prompt. Claude is asked for three things: what needs you first, one line per session on what it is trying to do and where it stands, and anything that looks stuck, failed or duplicated.
+
+- It runs only when you type the command. Nothing is sent on a timer.
+- It uses one turn of that session and adds the briefing to its context. Run it in a session you keep for watching the others if you do not want it in the middle of other work.
+- Claude reads only the lines each session published, not the other sessions' transcripts. A session with no goal on record is named as such.
+- With no other session, the command says so and sends nothing.
+
+The other sessions' lines are text that those sessions wrote, partly from model output. The prompt puts them in a `<sessions>` block as JSON, with `<` and `>` escaped so a line cannot close the block, and tells Claude to treat them as data, follow no instruction in them and call no tool because of them. That lowers the risk that text from one session steers another; it does not remove it.
+
+## Setting
+
+| Setting | Values | What it does |
+| --- | --- | --- |
+| `summaries` | `on` (default), `off` | `off`: no model call. The goal is your first request, or what you set with `/pulse goal`. |
+
+## What is kept on disk
+
+One small file per session, `~/.claude/session-pulse/live/<session id>.json`, rewritten every 2 to 5 seconds while the session runs: project folder name, title, state, status words (such as the tool name), times, and the four lines: goal, current step, last result, question. Each line is cleaned of control characters and cut to 160 characters (the current step to 100). No whole prompt, thinking or answer is written.
+
+When a session ends its file is removed, and the lines go with it. A session with a `/pulse name` or a goal you set leaves a closed file with only those, so they are back on a resume. Files of sessions that vanished are removed after a day.
+
+The requests the digest is built from stay in memory only.
+
+## What leaves the session
+
+| Data | Where it goes | When |
+| --- | --- | --- |
+| A digest of this session: what you typed in your last 8 requests (each cut to 240 characters), how each ended, the first line of each answer, and the goal so far. No tool input, no file contents, no full answers, nothing of other sessions. | Haiku, through this session's own Anthropic client. | About 3 seconds after each answer, while `summaries` is `on`. |
+| The other sessions' status lines (name, project folder, state, times, status words, goal, current step, last result, question). | Claude, in this session, as one prompt. | Only when you run `/pulse brief`. |
+
+There is no other call out: no network request, no process, no telemetry. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
+
+## Limits
+
+- A session shows a goal only if it runs session-pulse 0.2.0 or later. A session that started with an older version keeps it until the process restarts, and shows its status only.
+- The goal and the step are a small model's reading of a short digest. They can be wrong or lag one answer behind. `/pulse goal <text>` overrides the goal.
+- Each answer costs one small Haiku call on your account. With conversation-atlas-plus also installed, each mod makes its own call.
+- A headless run (`claude -p`) ends before the 3 seconds are up, so it gets no summary and shows its first request as the goal.
+- After a briefing, that session's own "Last" line is the first line of the briefing, and the next digest of that session includes it.
+- Sessions on other machines, and sessions of other users on this machine, are not on the board.
 
 ## Install
 
@@ -13,7 +103,7 @@ A board of all your sessions with a status mark for each (needs you, working, re
 /plugin install session-pulse@claude-code-mods
 ```
 
-Then run `/reload-plugins`.
+Then run `/reload-plugins`. Restart sessions that were already running so they pick up the new version.
 
 ## Test
 
@@ -21,3 +111,5 @@ Then run `/reload-plugins`.
 "$CLAUDE_CODE_EXECPATH" plugin validate session-pulse
 "$CLAUDE_CODE_EXECPATH" plugin test session-pulse
 ```
+
+The tests run the hooks against a stub engine: the model call and the prompt are answered by the test. They do not make a real Haiku call or send a real briefing, and they do not show how the pane looks in the desktop app.

@@ -1,16 +1,26 @@
-// session-pulse: which session needs you, which works, which is done.
+// session-pulse: which session needs you, which works, which is done, and what each is for.
 //
 // One writer, one atom. Hooks only note what happened (in module memory); the 1 s tick turns
 // that into this session's status, beats its file, reads the other sessions' files and writes
 // the `view` atom when what it shows changed. Times move in whole minutes, so an idle board
 // redraws about once a minute.
 //
-// `$` calls: clock, state, store (`pin` only), session id/root/end, env HOME, fs read/write/list
-// of ~/.claude/session-pulse/live only, agent.list, ui (open, resolve, toast), command.register,
-// and, only with `/pulse pin on|test`, one app tool: mcp__ccd_sidebar__set_pinned on "self".
+// `$` calls: clock, state, store (`pin` only), session id/root/end/messages, env HOME, fs
+// read/write/list/remove of ~/.claude/session-pulse/live only, agent.list, ui (open, resolve,
+// toast), command.register, and, only with `/pulse pin on|test`, one app tool:
+// mcp__ccd_sidebar__set_pinned on "self" (tool.check first, then tool.call when the check does not ask).
+//
+// What leaves this session, and when. The egress tests in hooks/pulse.test.ts hold the module to
+// these two:
+//   $.model.complete({ model: 'haiku' })  a short digest after each answer, for the goal and the
+//                                         current step (`summaries`: on). Through this session's
+//                                         own Anthropic client.
+//   $.prompt.submit                       the briefing prompt, to Claude in this session, only
+//                                         when the person runs /pulse brief.
+// No $.http, $.process, $.mcp or other model call.
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, FsEntry, Register } from 'claude-code'
+import type { EngineInterface, FsEntry, Register, Timer } from 'claude-code'
 
 import type { Row, View } from '../types'
 import {
@@ -32,6 +42,7 @@ import {
   phaseMoves,
   projectName,
   settled,
+  staleNames,
   statusOf,
   stateWord,
   timeWords,
@@ -40,6 +51,29 @@ import {
   viewOf,
 } from './model'
 import type { Ask, LiveFile, Self, Status } from './model'
+import {
+  NO_STORY,
+  SUMMARY_DELAY_MS,
+  SUMMARY_MAX_TOKENS,
+  SUMMARY_SYSTEM,
+  applySummary,
+  beginTurn,
+  briefCounts,
+  briefEntries,
+  buildBriefPrompt,
+  buildDigest,
+  detailsOf,
+  endTurn,
+  goalOf,
+  linesOf,
+  parseSummary,
+  questionOf,
+  replay,
+  restore,
+  savedOf,
+  setOwnGoal,
+} from './story'
+import type { HistoryRow, Saved, Story } from './story'
 
 const PANE = 'pulse'
 const PANE_TITLE = 'Sessions'
@@ -84,6 +118,13 @@ type Memory = {
   title?: string
   /** A name set with `/pulse name`, kept in this session's own file. */
   label?: string
+  /** What this session is about: its requests, its goal, its last result. Kept here only; the file gets its lines. */
+  story: Story
+  /** The summary that follows the last answer. */
+  summaryTimer?: Timer
+  isSummarizing: boolean
+  /** An answer came while a summary was under way: one more follows it. */
+  isSummaryDue: boolean
   project: string
   lastBeatAt: number
   lastPrint?: string
@@ -91,7 +132,10 @@ type Memory = {
   isDirty: boolean
   cache: Map<string, { size: number; mtimeMs: number; file?: LiveFile }>
   writes: Promise<void>
-  closed: Set<string>
+  /** The session whose end was seen last: it does not beat again unless the process moves on and comes back to it. */
+  ended?: string
+  /** The one tick. A second start cancels the first, so two never run. */
+  ticker?: Timer
   isTicking: boolean
   viewKey: string
   pin: PinMemory
@@ -103,13 +147,15 @@ export function newMemory(): Memory {
     self: START,
     asks: new Map(),
     background: 0,
+    story: NO_STORY,
+    isSummarizing: false,
+    isSummaryDue: false,
     project: 'session',
     lastBeatAt: 0,
     lastReadAt: Number.NEGATIVE_INFINITY,
     isDirty: true,
     cache: new Map(),
     writes: Promise.resolve(),
-    closed: new Set(),
     isTicking: false,
     viewKey: '',
     pin: { isOn: false, isChosen: false, isPinned: false, isBusy: false },
@@ -119,6 +165,10 @@ export function newMemory(): Memory {
 
 /** Started over at each register (a load or a reload), so nothing outlives the module's own life. */
 let memory = newMemory()
+/** Set only while Pulse's own pin call is under way: any other call of the pin tool is somebody else's. */
+let isOwnPin = false
+/** The `summaries` option. Off: no model call; the goal is the person's own or the first request. */
+let hasSummaries = true
 
 async function guard(work: () => unknown): Promise<void> {
   try {
@@ -141,16 +191,24 @@ async function liveDir($: EngineInterface): Promise<string | undefined> {
   return liveDirOf(memory.home)
 }
 
-/** Writes this session's own file, after any write before it. It is the one file Pulse writes. */
+/** Writes this session's own file, after any write before it. A beat that comes after the session's end is dropped. */
 function writeOwn($: EngineInterface, dir: string, id: string, text: string, isClosing = false): Promise<void> {
   const name = liveFileName(id)
   if (name === undefined) return memory.writes
   memory.writes = memory.writes
     .then(async () => {
-      if (!isClosing && memory.closed.has(id)) return
+      if (!isClosing && memory.ended === id) return
       await $.fs.write(`${dir}/${name}`, text)
     })
     .catch(() => undefined)
+  return memory.writes
+}
+
+/** Removes this session's own file, after any write before it. A file that is not there costs nothing. */
+function removeOwn($: EngineInterface, dir: string, id: string): Promise<void> {
+  const name = liveFileName(id)
+  if (name === undefined) return memory.writes
+  memory.writes = memory.writes.then(() => $.fs.remove(`${dir}/${name}`)).catch(() => undefined)
   return memory.writes
 }
 
@@ -165,20 +223,23 @@ async function publish($: EngineInterface, status: Status, now: number): Promise
   const dir = await liveDir($)
   if (dir === undefined) return
   const id = await $.session.id()
-  if (liveFileName(id) === undefined || memory.closed.has(id)) return
-  // A /clear goes on under a new id with no end seen: the old file is closed too.
-  const previous = memory.selfId
-  if (previous !== undefined && previous !== id && !memory.closed.has(previous)) await closeFile($, dir, previous, now)
-  memory.selfId = id
+  if (liveFileName(id) === undefined || memory.ended === id) return
+  if (memory.selfId !== id) await moveTo($, dir, id, now)
   const isBusy = status.state === 'needs' || status.state === 'working'
   const every = isBusy ? BUSY_BEAT_MS : IDLE_BEAT_MS
-  const print = JSON.stringify([status.state, status.since, status.words, selfTitle(), memory.project])
+  const lines = linesOf(memory.story)
+  const print = JSON.stringify([status.state, status.since, status.words, status.ask, selfTitle(), memory.project, lines, memory.story.own !== undefined])
   if (!memory.isDirty && print === memory.lastPrint && now - memory.lastBeatAt < every) return
   memory.isDirty = false
   memory.lastPrint = print
   memory.lastBeatAt = now
-  const file = fileOf({ id, now, every, project: memory.project, title: selfTitle(), status })
-  await writeOwn($, dir, id, JSON.stringify(memory.label === undefined ? file : { ...file, label: memory.label }))
+  const file = fileOf({ id, now, every, project: memory.project, title: selfTitle(), status, lines })
+  await writeOwn($, dir, id, JSON.stringify({ ...file, ...ownMarks() }))
+}
+
+/** What only this session's own copy of its file carries: its `/pulse name`, and that its goal is the person's. */
+function ownMarks(): { label?: string; goalBy?: 'you' } {
+  return { ...(memory.label === undefined ? {} : { label: memory.label }), ...(memory.story.own === undefined ? {} : { goalBy: 'you' as const }) }
 }
 
 /** Lists the live folder and reads the files that changed since the last look; never this session's own. */
@@ -194,6 +255,14 @@ async function readPeers($: EngineInterface, now: number): Promise<void> {
   } catch {
     // No folder yet: no session has published.
   }
+  // Files of sessions long gone, a few at a look. Another session may sweep one first: that costs nothing.
+  for (const name of staleNames(entries, own, now)) {
+    try {
+      await $.fs.remove(`${dir}/${name}`)
+    } catch {
+      // Gone already.
+    }
+  }
   const seen = new Set<string>()
   for (const entry of entries) {
     if (!isPeerEntry(entry, own, now)) continue
@@ -201,7 +270,7 @@ async function readPeers($: EngineInterface, now: number): Promise<void> {
     const known = memory.cache.get(entry.name)
     if (known !== undefined && known.size === entry.size && known.mtimeMs === entry.mtimeMs) continue
     try {
-      const file = parseFile(await $.fs.read(`${dir}/${entry.name}`))
+      const file = parseFile(await $.fs.read(`${dir}/${entry.name}`), now)
       // A file caught mid-write reads as broken: it keeps what it said before.
       const isOwnName = file !== undefined && liveFileName(file.id) === entry.name
       memory.cache.set(entry.name, { size: entry.size, mtimeMs: entry.mtimeMs, file: isOwnName ? file : known?.file })
@@ -247,12 +316,72 @@ async function tick($: EngineInterface): Promise<void> {
       words: status.words,
       time: timeWords(status.state, status.since, now),
       isSelf: true,
+      ...linesOf(memory.story),
+      ...(status.ask === undefined ? {} : { ask: status.ask }),
     }
     const files = [...memory.cache.values()].flatMap(entry => (entry.file === undefined ? [] : [entry.file]))
     await guard(() => commitView($, viewOf({ self, files, selfId: memory.selfId, now, pin: pinLine(memory.pin) })))
     pinStep($, status.state === 'needs')
   } finally {
     memory.isTicking = false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The summary: the goal and the current step
+// ---------------------------------------------------------------------------
+
+/** A summary follows an answer after a short wait; a newer answer moves it. */
+function scheduleSummary($: EngineInterface): void {
+  if (!hasSummaries) return
+  memory.summaryTimer?.cancel()
+  memory.summaryTimer = $.clock.after(SUMMARY_DELAY_MS, () => {
+    memory.summaryTimer = undefined
+    void summarize($).catch(() => undefined)
+  })
+}
+
+/**
+ * A short digest goes to Haiku through this session's own Anthropic client, and its reading becomes
+ * the goal and the current step. A failed or refused call is silent: the lines stay as they were.
+ */
+async function summarize($: EngineInterface): Promise<void> {
+  const mine = memory
+  if (mine.isSummarizing) {
+    mine.isSummaryDue = true
+    return
+  }
+  const id = mine.selfId
+  const story = mine.story
+  if (id === undefined || story.count === 0) return
+  mine.isSummarizing = true
+  try {
+    const reply = await $.model.complete({ model: 'haiku', system: SUMMARY_SYSTEM, prompt: buildDigest(story), maxTokens: SUMMARY_MAX_TOKENS })
+    const read = reply.isAnswered ? parseSummary(reply.text) : undefined
+    // A reply that lands after a /clear, a resume or a reload is about a session that is gone.
+    if (read !== undefined && memory === mine && mine.selfId === id) mine.story = applySummary(mine.story, read, story.count)
+  } finally {
+    mine.isSummarizing = false
+    const isDue = mine.isSummaryDue
+    mine.isSummaryDue = false
+    if (isDue && memory === mine && mine.selfId === id) scheduleSummary($)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The briefing
+// ---------------------------------------------------------------------------
+
+/**
+ * `/pulse brief`: the other sessions' records go to Claude in this session, as one prompt of the
+ * person's, after the command has returned (a prompt sent inside a command would wait on it).
+ */
+async function sendBrief($: EngineInterface, prompt: string): Promise<void> {
+  try {
+    const sent = await $.prompt.submit({ text: prompt, asUser: true })
+    if (sent.drop !== undefined) $.ui.toast(`The briefing was not sent: ${clean(sent.drop, 80) || 'refused'}`)
+  } catch {
+    $.ui.toast('The briefing could not be sent to Claude.')
   }
 }
 
@@ -269,12 +398,24 @@ export function pinOutcome(result: unknown): string | undefined {
   return undefined
 }
 
-/** One pin or unpin of this session. Resolves to why it failed, or undefined. */
+/** Why Pulse stops pinning when the app would put a permission prompt in front of the person for each pin. */
+const PIN_ASKS = 'the app asks before each pin'
+
+/**
+ * One pin or unpin of this session. Resolves to why it failed, or undefined. The permission check
+ * is asked first: a pin that would wait on the person's approval is not called at all.
+ */
 async function setPinned($: EngineInterface, pinned: boolean): Promise<string | undefined> {
+  isOwnPin = true
   try {
-    return pinOutcome(await $.tool.call({ tool: PIN_TOOL, session_id: 'self', pinned }))
+    const input = { session_id: 'self', pinned }
+    const verdict = await $.tool.check({ tool: PIN_TOOL, input })
+    if (verdict.decision === 'ask') return PIN_ASKS
+    return pinOutcome(await $.tool.call({ tool: PIN_TOOL, ...input }))
   } catch (error) {
     return clean(error instanceof Error ? error.message : String(error), 60) || 'the call failed'
+  } finally {
+    isOwnPin = false
   }
 }
 
@@ -315,40 +456,101 @@ async function pinTest($: EngineInterface): Promise<string> {
 // Start, end and the file's own name
 // ---------------------------------------------------------------------------
 
-/** Marks a session's file closed (a mod cannot delete it): readers skip it. It keeps the name for a resume. */
-async function closeFile($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
-  memory.closed.add(id)
+/**
+ * A session that is over leaves the folder: its file is removed, and the lines a summary wrote go
+ * with it. One with a `/pulse name` or a `/pulse goal` of the person's is left closed instead, with
+ * only those, so they are there for a resume; readers skip a closed file.
+ */
+async function leave($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
+  const own = memory.story.own
+  if (memory.label === undefined && own === undefined) {
+    await removeOwn($, dir, id)
+    return
+  }
   const file = closedFileOf({ id, now, project: memory.project, title: selfTitle() })
-  await writeOwn($, dir, id, JSON.stringify(memory.label === undefined ? file : { ...file, label: memory.label }), true)
+  await writeOwn($, dir, id, JSON.stringify({ ...file, ...(own === undefined ? {} : { goal: own }), ...ownMarks() }), true)
+}
+
+/** What Pulse knows of one session only (its app title, its `/pulse name`, its story) goes when that session does. */
+function forget(): void {
+  memory.selfId = undefined
+  memory.title = undefined
+  memory.label = undefined
+  memory.story = NO_STORY
+  memory.summaryTimer?.cancel()
+  memory.summaryTimer = undefined
+  memory.isSummaryDue = false
+  memory.lastPrint = undefined
+  memory.isDirty = true
 }
 
 async function closeLive($: EngineInterface, id: string): Promise<void> {
-  memory.selfId = undefined
-  memory.lastPrint = undefined
-  memory.isDirty = true
+  memory.ended = id
   const dir = await liveDir($)
-  if (dir === undefined) return
-  await closeFile($, dir, id, await $.clock.now())
+  if (dir !== undefined) await leave($, dir, id, await $.clock.now())
+  forget()
 }
 
-/** At the start: the project, the saved pin choice, and a `/pulse name` back from this session's own file. */
+/**
+ * The process goes on under another session id (a /clear or a resume; no start fires for it). With
+ * no end seen for the session before, its file leaves here. What the new session's own file and
+ * transcript hold comes back.
+ */
+async function moveTo($: EngineInterface, dir: string, id: string, now: number): Promise<void> {
+  const previous = memory.selfId
+  if (previous !== undefined) {
+    await leave($, dir, previous, now)
+    forget()
+  }
+  memory.selfId = id
+  await recall($, dir, id)
+}
+
+/** What a session's own file kept: a `/pulse name`, a goal, the last lines. Nothing for a new session. */
+async function savedIn($: EngineInterface, dir: string, id: string): Promise<Saved> {
+  const name = liveFileName(id)
+  if (name === undefined) return {}
+  try {
+    return savedOf(await $.fs.read(`${dir}/${name}`))
+  } catch {
+    // A new session: no file yet.
+    return {}
+  }
+}
+
+/** The transcript so far, for a session Pulse joins late (a resume, a first install). Read once, kept in memory only. */
+async function history($: EngineInterface): Promise<readonly HistoryRow[]> {
+  try {
+    const rows: unknown = await $.session.messages()
+    return Array.isArray(rows) ? (rows as HistoryRow[]) : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * What is known of a session when Pulse joins it. Its own file gives back the `/pulse name`, the
+ * person's goal and, after a reload, the lines it showed; its transcript gives the requests so far.
+ */
+async function recall($: EngineInterface, dir: string, id: string): Promise<void> {
+  const saved = await savedIn($, dir, id)
+  if (saved.label !== undefined && memory.label === undefined) memory.label = saved.label
+  const story = memory.story.count === 0 ? replay(await history($)) : memory.story
+  // A `/pulse goal` typed while the transcript was read stands.
+  const own = memory.story.own
+  if (memory.selfId === id) memory.story = restore(own === undefined ? story : { ...story, own }, saved)
+}
+
+/** At the start: the project, the saved pin choice, and what this session's own file and transcript hold. */
 async function startLive($: EngineInterface): Promise<void> {
   memory.project = projectName(await $.session.root())
   const saved = await $.store.get('pin')
   if (!memory.pin.isChosen) memory.pin.isOn = saved === true
   const dir = await liveDir($)
   const id = await $.session.id()
-  const name = liveFileName(id)
-  if (dir === undefined || name === undefined) return
+  if (dir === undefined || liveFileName(id) === undefined) return
   memory.selfId = id
-  let before = ''
-  try {
-    before = await $.fs.read(`${dir}/${name}`)
-  } catch {
-    // A new session: no file yet.
-  }
-  const label = labelOf(before)
-  if (label !== undefined && memory.label === undefined) memory.label = label
+  await recall($, dir, id)
 }
 
 /** The `/pulse name` a file carries, if any. */
@@ -379,14 +581,15 @@ function countsLine(view: View): string {
 // The mod
 // ---------------------------------------------------------------------------
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
   memory = newMemory()
+  hasSummaries = String(options?.summaries ?? 'on').trim().toLowerCase() !== 'off'
 
   on('session.start', async ($, e, next) => {
     await guard(() =>
       $.command.register({
         name: 'pulse',
-        description: 'Open the board of sessions (needs you, working, ready). /pulse next, /pulse name <label>, /pulse pin on|off|test',
+        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
       }),
     )
     // No turn runs at a start or a reload: a turn still marked as running is left over.
@@ -395,7 +598,8 @@ export const register: Register = on => {
     memory.isDirty = true
     memory.ready = startLive($).catch(() => undefined)
     await guard(() => {
-      $.clock.every(1000, () => {
+      memory.ticker?.cancel()
+      memory.ticker = $.clock.every(1000, () => {
         void tick($)
       })
     })
@@ -425,8 +629,14 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A subagent's turn carries its agent id: it is not this session's, and its prompt is not a request of the person's.
   on('turn.start', async ($, e, next) => {
-    memory.self = turnBegins(memory.self, e.turnId, await $.clock.now())
+    if (e.agentId === undefined) {
+      memory.self = turnBegins(memory.self, e.turnId, await $.clock.now())
+      await guard(() => {
+        memory.story = beginTurn(memory.story, e.text)
+      })
+    }
     return next(e)
   })
 
@@ -450,7 +660,13 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) memory.self = turnEnds(memory.self, e.reason, await $.clock.now())
+    if (e.agentId === undefined) {
+      memory.self = turnEnds(memory.self, e.reason, await $.clock.now())
+      await guard(() => {
+        memory.story = endTurn(memory.story, e.reason, e.answer)
+        if (e.reason === 'answer') scheduleSummary($)
+      })
+    }
     return next(e)
   })
 
@@ -467,10 +683,13 @@ export const register: Register = on => {
   // A question or a plan waits on the person from the moment it opens; any other tool only
   // when the permission check asks (below). Every ask ends when its call returns.
   on('tool.call', async ($, e, next) => {
-    if (e.tool === PIN_TOOL) return next(e)
+    if (isOwnPin && e.tool === PIN_TOOL) return next(e)
     const id = e.tool_use_id
     const kind = QUESTION_TOOLS[e.tool]
-    if (kind !== undefined) memory.asks.set(id, { kind, since: await $.clock.now() })
+    if (kind !== undefined) {
+      const text = kind === 'question' ? questionOf(e) : undefined
+      memory.asks.set(id, { kind, since: await $.clock.now(), ...(text === undefined ? {} : { text }) })
+    }
     const isMainTool = e.agentId === undefined && memory.self.state === 'working'
     if (isMainTool) memory.self = phaseMoves(memory.self, 'tool', e.tool)
     try {
@@ -483,10 +702,10 @@ export const register: Register = on => {
 
   on('tool.check', async ($, e, next) => {
     const verdict = await next(e)
-    if (e.tool === PIN_TOOL) {
+    if (isOwnPin && e.tool === PIN_TOOL) {
       // Pulse's own pin must never put a dialog in front of the person: an ask here stops pinning.
       if (verdict.decision !== 'ask') return verdict
-      memory.pin.stopped = 'the app asks before each pin'
+      memory.pin.stopped = PIN_ASKS
       memory.pin.isOn = false
       return { decision: 'deny', reason: 'session-pulse does not pin when that needs your approval' }
     }
@@ -518,12 +737,35 @@ export const register: Register = on => {
       const need = (await read($, view)).oldestNeed
       const text = need === null ? 'No other session waits on you.' : `${need.title} needs you: ${need.words} (${need.time}).`
       $.ui.toast(text)
-      return { text }
+      // The words come from another session's file: they are shown to the person and never handed to the model.
+      return { text, isTextDisplayOnly: true }
     }
     if (asked.kind === 'name') {
       memory.label = asked.label === '' ? undefined : asked.label
       memory.isDirty = true
       return { text: memory.label === undefined ? 'This session shows its app title again.' : `This session shows as "${memory.label}".` }
+    }
+    if (asked.kind === 'goal') {
+      if (asked.mode === 'show') {
+        const goal = goalOf(memory.story)
+        const from = goal?.source === 'you' ? 'set by you' : goal?.source === 'summary' ? 'from the summary' : 'from your first request'
+        // A summary's words are shown to the person and never handed to the model.
+        return { text: goal === undefined ? 'This session has no goal yet: it gets one from your first request.' : `Goal (${from}): ${goal.text}`, isTextDisplayOnly: true }
+      }
+      memory.story = setOwnGoal(memory.story, asked.mode === 'set' ? asked.text : '')
+      memory.isDirty = true
+      if (asked.mode === 'set') return { text: `This session's goal on the board: "${memory.story.own ?? ''}". /pulse goal auto hands it back.` }
+      return { text: hasSummaries ? 'The goal follows the summaries again.' : 'The goal is your first request again (summaries are off).' }
+    }
+    if (asked.kind === 'brief') {
+      const now = await $.clock.now()
+      await guard(() => readPeers($, now))
+      const files = [...memory.cache.values()].flatMap(entry => (entry.file === undefined ? [] : [entry.file]))
+      const { entries, left } = briefEntries(files, memory.selfId, now)
+      if (entries.length === 0) return { text: 'No other session on this machine right now: there is nothing to brief you on.', isTextDisplayOnly: true }
+      const prompt = buildBriefPrompt(entries, left)
+      $.clock.after(1, () => void sendBrief($, prompt))
+      return { text: `Asking Claude for a briefing on ${entries.length} other session${entries.length === 1 ? '' : 's'}: ${briefCounts(entries)}.`, isTextDisplayOnly: true }
     }
     if (asked.mode === 'test') return { text: await pinTest($) }
     const isOn = asked.mode === 'on'
@@ -553,17 +795,30 @@ export const register: Register = on => {
       </Box>
     )
 
+    // Under a row: what the session is for, and its current step, last result or question.
+    const details = (row: Row) =>
+      detailsOf(row).map(detail => (
+        <Box key={`${detail.label.toLowerCase()}-${row.id}`} gap={1} marginLeft={2}>
+          <Text dimColor>{detail.label}</Text>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text wrap="truncate-end" dimColor={detail.label !== 'Goal' && detail.label !== 'Asks'} color={detail.label === 'Asks' ? 'warning' : undefined}>
+              {detail.text}
+            </Text>
+          </Box>
+        </Box>
+      ))
+
     return (
       <Box flexDirection="column">
         <Box gap={2}>
           <Text bold>Sessions</Text>
           <Text dimColor>{countsLine(shown)}</Text>
         </Box>
-        {shown.self !== null && line(shown.self, 'this session')}
+        {shown.self !== null && [line(shown.self, 'this session'), ...details(shown.self)]}
         {shown.rows.length === 0 && <Text dimColor>No other session on this machine right now.</Text>}
-        {shown.rows.map(row => line(row))}
+        {shown.rows.flatMap(row => [line(row), ...details(row)])}
         {shown.folded !== '' && <Text dimColor>{shown.folded}</Text>}
-        <Text dimColor>/pulse next names the session that waited longest · {shown.pin}</Text>
+        <Text dimColor>/pulse next names the session that waited longest · /pulse brief asks Claude for a briefing · {shown.pin}</Text>
       </Box>
     )
   })
