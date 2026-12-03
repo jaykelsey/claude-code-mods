@@ -23,6 +23,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, FsEntry, Register, Timer } from 'claude-code'
 
 import type { Row, View } from '../types'
+import { AVATAR_MIN_COLUMNS, HEAD, avatarAlt, avatarCells, avatarSvg } from './avatar'
 import {
   BUSY_BEAT_MS,
   IDLE_BEAT_MS,
@@ -568,6 +569,11 @@ export function labelOf(text: string): string | undefined {
 // Drawing
 // ---------------------------------------------------------------------------
 
+/** The command that starts the standalone board, for a mod installed at `root`. */
+export function windowCommand(root: string): string {
+  return `node "${root.replace(/\/+$/, '')}/bin/pulse-watch.mjs"`
+}
+
 function countsLine(view: View): string {
   const parts: string[] = []
   for (const state of ['needs', 'working', 'ready', 'failed'] as const) {
@@ -589,7 +595,7 @@ export const register: Register = (on, options) => {
     await guard(() =>
       $.command.register({
         name: 'pulse',
-        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
+        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse brief, /pulse window, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
       }),
     )
     // No turn runs at a start or a reload: a turn still marked as running is left over.
@@ -733,6 +739,14 @@ export const register: Register = (on, options) => {
       await $.ui.open({ id: PANE, title: PANE_TITLE })
       return { text: 'Sessions board opened.' }
     }
+    if (asked.kind === 'window') {
+      // A mod cannot open a window of the system's. The board's own program can run in one: it reads
+      // the status files and needs no session. This only says how to start it; nothing is run.
+      return {
+        text: `The board can run in a terminal window of its own, with no session behind it. In a new terminal window:\n\n  ${windowCommand($.plugin.root)}\n\nIt reads the status files every 2 seconds and writes nothing. q quits; --bell rings when a session starts to wait on you.`,
+        isTextDisplayOnly: true,
+      }
+    }
     if (asked.kind === 'next') {
       const need = (await read($, view)).oldestNeed
       const text = need === null ? 'No other session waits on you.' : `${need.title} needs you: ${need.words} (${need.time}).`
@@ -795,6 +809,19 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
+    // Left of a row: the session's companion, as tall as the row and its lines.
+    const hasFaces = e.props.bodyColumns >= AVATAR_MIN_COLUMNS
+    const face = (row: Row, lines: number) => {
+      if (e.surface === 'terminal') {
+        const { Raster } = $.ui.resolve(e)
+        const frame = avatarCells(row.id, row.state, lines)
+        return <Raster key={`face-${row.id}`} columns={frame.columns} rows={frame.rows} cells={frame.cells} />
+      }
+      const { Svg } = $.ui.resolve(e)
+      const scale = lines > 1 ? 2 : 1
+      return <Svg key={`face-${row.id}`} source={avatarSvg(row.id, row.state, scale)} alt={avatarAlt(row.title)} width={HEAD.width * scale} height={HEAD.height * scale} />
+    }
+
     // Under a row: what the session is for, and its current step, last result or question.
     const details = (row: Row) =>
       detailsOf(row).map(detail => (
@@ -808,15 +835,30 @@ export const register: Register = (on, options) => {
         </Box>
       ))
 
+    // A session on the board: its avatar, then its row and the lines under it.
+    const entry = (row: Row, tag?: string) => {
+      const under = details(row)
+      if (!hasFaces) return [line(row, tag), ...under]
+      return [
+        <Box key={`who-${row.id}`} gap={1}>
+          <Box flexShrink={0}>{face(row, 1 + under.length)}</Box>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            {line(row, tag)}
+            {under}
+          </Box>
+        </Box>,
+      ]
+    }
+
     return (
       <Box flexDirection="column">
         <Box gap={2}>
           <Text bold>Sessions</Text>
           <Text dimColor>{countsLine(shown)}</Text>
         </Box>
-        {shown.self !== null && [line(shown.self, 'this session'), ...details(shown.self)]}
+        {shown.self !== null && entry(shown.self, 'this session')}
         {shown.rows.length === 0 && <Text dimColor>No other session on this machine right now.</Text>}
-        {shown.rows.flatMap(row => [line(row), ...details(row)])}
+        {shown.rows.flatMap(row => entry(row))}
         {shown.folded !== '' && <Text dimColor>{shown.folded}</Text>}
         <Text dimColor>/pulse next names the session that waited longest · /pulse brief asks Claude for a briefing · {shown.pin}</Text>
       </Box>

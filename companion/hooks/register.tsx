@@ -40,6 +40,8 @@ import {
   stepUpdate,
 } from './activity'
 import type { Facts, JobStart, Shown, Work } from './activity'
+import { DEFAULT_LOOK, lookOf } from './look'
+import type { Look } from './look'
 import { FACE_TEXT, HEAD, bandLabel, bubbleOf, headSvg, jobBlocks, jobExtra, jobSentence, legendOf, paneLayout, sceneAlt, sceneCells, sceneSvg } from './draw'
 
 export const PANE = 'companion'
@@ -154,6 +156,8 @@ type Memory = {
   isAgain: boolean
   /** Background work still running, oldest first. A reload starts this empty and does not ask again. */
   jobs: LiveJob[]
+  /** The colours this session's companion wears, from the session id; session-pulse's board draws the same. */
+  look: Look
   /** The jobs last written, so an unchanged list is not written again. */
   jobsJson: string
   /** When the row and the pane next look at a running job's age. */
@@ -191,6 +195,7 @@ function newMemory(isShowingThoughts: boolean, isEstimating: boolean): Memory {
     isRefreshing: false,
     isAgain: false,
     jobs: [],
+    look: DEFAULT_LOOK,
     jobsJson: '',
     jobsPoke: Number.POSITIVE_INFINITY,
   }
@@ -490,6 +495,8 @@ export const register: Register = (on, options) => {
     m.shown = undefined
     m.flushed = UNWRITTEN
     m.hushed = await read($, isHushed).catch(() => false)
+    // The id is only hashed, to pick the colours; it is kept nowhere.
+    m.look = lookOf(await $.session.id().catch(() => undefined))
     await writeJobs($, m)
     await settle($, m)
     if (isOpeningAtStart && e.isInteractive) void openPane($)
@@ -796,7 +803,7 @@ export const register: Register = (on, options) => {
       face = <Text color={isWaiting ? 'warning' : 'claude'}>{FACE_TEXT[what.activity]}</Text>
     } else {
       const { Svg } = $.ui.resolve(e)
-      face = <Svg key="companion-face" source={headSvg(what.activity)} alt={FACE_TEXT[what.activity]} width={HEAD.width * HEAD.scale} height={HEAD.height * HEAD.scale} />
+      face = <Svg key="companion-face" source={headSvg(what.activity, m.look)} alt={FACE_TEXT[what.activity]} width={HEAD.width * HEAD.scale} height={HEAD.height * HEAD.scale} />
     }
 
     return (
@@ -837,13 +844,13 @@ export const register: Register = (on, options) => {
     let picture
     if (e.surface === 'terminal') {
       const { Raster } = $.ui.resolve(e)
-      const frame = sceneCells(what)
+      const frame = sceneCells(what, m.look)
       picture = <Raster key="scene" columns={frame.columns} rows={frame.rows} cells={frame.cells} />
     } else {
       // An image, not an interactive frame: its two frames still take turns in it, and a new
       // picture replaces the old one in place.
       const { Svg } = $.ui.resolve(e)
-      picture = <Svg key="scene" source={sceneSvg(what)} alt={sceneAlt(what)} />
+      picture = <Svg key="scene" source={sceneSvg(what, m.look)} alt={sceneAlt(what)} />
     }
 
     return (

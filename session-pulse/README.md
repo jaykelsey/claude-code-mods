@@ -6,6 +6,8 @@ A one-line band above the prompt counts the other sessions and names the one tha
 
 ## The board
 
+![The board in a terminal, with each session's avatar](docs/board.png)
+
 `/pulse` opens it. Sessions that wait on you come first, then working, failed, ready, idle and offline. Every other session that needs you, works, is ready or failed gets a row. Idle and offline ones fill the board up to 8 rows, and the rest are counted in one line.
 
 ```
@@ -28,6 +30,15 @@ Under each row that needs you, works, is ready or failed:
 
 Idle and offline sessions stay one line.
 
+### Avatars
+
+Left of each session is its avatar: the head of that session's [companion](../companion/), in the hair, hoodie, headphones and skin the companion mod picks from the same session id. A session that runs both mods shows the same character in its companion pane and on every board. A session without the companion mod still gets its avatar, since the board draws it from the id alone.
+
+- In the terminal the avatar is as tall as the session's lines: a small head and hoodie over three lines, the hair and eyes on a one-line row. An offline session is greyed, with its eyes closed.
+- On the desktop app and VS Code it is the companion's head as an image, with the face of the state: a smile while it waits on you, eyes on the monitor while it works, happy eyes when ready, a wince when it failed.
+- A pane narrower than 48 columns shows no avatars, so the names and the status keep their room.
+- There are 1,536 looks. Two sessions can land on the same one.
+
 ## Commands
 
 | Command | What it does |
@@ -35,11 +46,38 @@ Idle and offline sessions stay one line.
 | `/pulse` | Opens the board. |
 | `/pulse next` | Names the session that has waited on you longest. |
 | `/pulse brief` | Asks Claude, in this session, for a briefing on your other sessions. |
+| `/pulse window` | Shows the command that opens the board in a terminal window of its own. |
 | `/pulse goal` | Shows this session's goal and where it is from. |
 | `/pulse goal <text>` | Sets your own goal for this session. Summaries do not replace it. |
 | `/pulse goal auto` | Hands the goal back to the summaries. |
 | `/pulse name <label>` | Renames this session on the board. `/pulse name` alone shows the app title again. |
 | `/pulse pin on\|off\|test` | Optional: the session pins itself in the desktop sidebar while it waits on you. |
+
+## The board in its own window
+
+The board can run in a terminal window of its own, with no Claude Code session behind it, so you can leave it up and never go back to a session to look.
+
+![The board in its own terminal window](docs/window.png)
+
+Open a new terminal window and run the command `/pulse window` shows. It is the program in the mod's folder:
+
+```
+node <the mod's folder>/bin/pulse-watch.mjs
+```
+
+From a clone of this repository that is `node session-pulse/bin/pulse-watch.mjs`. It needs Node 18 or later and nothing else.
+
+- It lists every session with a status file, in the board's order, with the same words and the same avatars. What does not fit the window's height is counted on one line.
+- It reads the status files every 2 seconds. It writes no file, makes no network request and no model call.
+- The window's title says who waits (`▲ 1 needs you · Sessions`), so it reads from the taskbar too.
+- `--bell` rings the terminal bell when another session starts to wait on you. `--once` prints the board once and exits. `--no-color` (or `NO_COLOR`) draws plain text with no avatars. `--dir <folder>` reads another folder. `q` or Ctrl+C quits.
+- It has no "this session" row and no `/pulse brief`: those belong to a session.
+
+A mod cannot open a system window itself, so `/pulse window` only shows the command; it starts nothing. `bin/pulse-watch.ts` is the source and `bin/pulse-watch.mjs` the same program bundled for Node:
+
+```
+bun build session-pulse/bin/pulse-watch.ts --target=node --outfile session-pulse/bin/pulse-watch.mjs
+```
 
 ## Where the goal comes from
 
@@ -85,7 +123,7 @@ The requests the digest is built from stay in memory only.
 | A digest of this session: what you typed in your last 8 requests (each cut to 240 characters), how each ended, the first line of each answer, and the goal so far. No tool input, no file contents, no full answers, nothing of other sessions. | Haiku, through this session's own Anthropic client. | About 3 seconds after each answer, while `summaries` is `on`. |
 | The other sessions' status lines (name, project folder, state, times, status words, goal, current step, last result, question). | Claude, in this session, as one prompt. | Only when you run `/pulse brief`. |
 
-There is no other call out: no network request, no process, no telemetry. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
+There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.mjs`) is a separate program you start yourself; it only reads the status files. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
 
 ## Limits
 
