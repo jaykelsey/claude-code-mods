@@ -24,6 +24,16 @@ export const AGENT_STALE_MS = 15 * 60_000
 export const TAIL_CHARS = 1_200
 /** A subject in a label is cut to this many characters. */
 export const SUBJECT_CHARS = 40
+/** A background job's latest update is cut to this many characters. */
+export const UPDATE_CHARS = 80
+/** The fact sent with the one time-left question is cut to this many characters. */
+export const ASK_CHARS = 400
+/** The one sentence that comes back with a time left is cut to this many characters. */
+export const RATIONALE_CHARS = 120
+/** The pane lists this many background jobs, then says how many more there are. */
+export const MAX_JOBS = 8
+/** While a background job runs, the row and the pane look again at least this often. */
+export const AGE_MS = 30_000
 
 /** Tools that always wait on the person. */
 export const PERSON_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode'])
@@ -500,6 +510,8 @@ export type Facts = {
   doneAt?: number
   /** When the last main turn ended in an error or a refusal. */
   oopsAt?: number
+  /** A sentence naming background work that is still running. It shows only once the main session is idle and no helper is. */
+  job?: string
 }
 
 /** What shows: a Now without its time. */
@@ -534,7 +546,7 @@ function workShown(work: Work, f: Facts): Shown {
  *    written). Read-only calls in a row, and thinking after them or after a query or a script
  *    run, are analyzing.
  * 3. After a main turn: done for DONE_MS, or oops for OOPS_MS; then delegating while subagents
- *    run; then idle.
+ *    run; then a background job that is still running; then idle.
  */
 export function activityFor(f: Facts, now: number): Shown {
   if (f.waiting !== undefined && now - f.waiting.since >= WAIT_DELAY_MS) {
@@ -561,6 +573,7 @@ export function activityFor(f: Facts, now: number): Shown {
   if (f.doneAt !== undefined && now - f.doneAt < DONE_MS) return show('done', 'Done')
   if (f.oopsAt !== undefined && now - f.oopsAt < OOPS_MS) return show('oops', 'Something went wrong')
   if (f.helpers > 0) return show('delegating', `${helpersWords(f.helpers)} still working`)
+  if (f.job !== undefined) return show('running', f.job)
 
   return show('idle', 'Ready when you are')
 }
@@ -680,4 +693,176 @@ export function bubbleLines(thought: string, width: number, maxLines: number): s
   last[0] = columnsOf(first) + 2 <= width ? `… ${first}` : `…${[...first].slice(2).join('')}`
 
   return last
+}
+
+// ---------- background jobs ----------
+
+/** A job a tool result just started. `detail` is the fact for the one time-left question, and is not kept. */
+export type JobStart = {
+  readonly id: string
+  readonly name: string
+  readonly detail: string
+  /** How long until the engine kills it, when the call said. */
+  readonly stopInMs?: number
+  /** A workflow's run, so a later agent of that run can name the step. */
+  readonly runId?: string
+}
+
+/** What Haiku's reply came to: a time left, or none. */
+export type EstimateRead = { readonly minutes: number; readonly rationale: string } | 'none'
+
+const DONE_STATUS = new Set(['completed', 'failed', 'killed'])
+
+/** A `KEY=value` in front of a command, quoted or not. The value is never sent on. */
+const LEADING_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s*/
+
+function recordOf(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+
+  return value as Readonly<Record<string, unknown>>
+}
+
+function msOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** The command with every leading `KEY=value` left out, cut to what the question may carry. */
+export function commandForAsk(command: string): string {
+  let rest = command.trim()
+  for (;;) {
+    const next = rest.replace(LEADING_ASSIGNMENT, '')
+    if (next === rest) break
+    rest = next.trim()
+  }
+
+  return clip(rest, ASK_CHARS)
+}
+
+/**
+ * A main-session tool result that left work running, or undefined.
+ * A command that finished in the foreground, and one that ends with the final response, is neither.
+ */
+export function jobStarted(
+  tool: string,
+  input: Readonly<Record<string, unknown>>,
+  result: unknown,
+  scripts: ReadonlyMap<string, Database> = new Map(),
+): JobStart | undefined {
+  const out = recordOf(result)
+  if (out === undefined) return undefined
+  if (tool === 'Bash' || tool === 'PowerShell') {
+    const id = text(out['backgroundTaskId'])
+    if (id === undefined || out['backgroundEndsWithFinalResponse'] === true) return undefined
+    const command = text(input['command'])
+    const fallback = command === undefined ? 'Running a command' : classifyCall({ tool, command }, scripts).label
+    const timeout = msOf(input['timeout'])
+
+    return {
+      id,
+      name: named(input['description'], fallback),
+      detail: command === undefined ? '' : commandForAsk(command),
+      ...(timeout === undefined ? {} : { stopInMs: timeout }),
+    }
+  }
+  if (tool === 'Monitor') {
+    const id = text(out['taskId'])
+    if (id === undefined) return undefined
+    const command = text(input['command'])
+    const persistent = out['persistent'] === true
+    const timeout = persistent ? undefined : (msOf(out['timeoutMs']) ?? msOf(input['timeout_ms']))
+
+    return {
+      id,
+      name: named(input['description'], classifyCall({ tool }, scripts).label),
+      detail: command === undefined ? '' : commandForAsk(command),
+      ...(timeout === undefined ? {} : { stopInMs: timeout }),
+    }
+  }
+  if (tool === 'Workflow') {
+    const status = text(out['status'])
+    if (status !== 'async_launched' && status !== 'remote_launched') return undefined
+    const id = text(out['taskId'])
+    if (id === undefined) return undefined
+    const workflowName = text(out['workflowName'])
+    const summary = text(out['summary'])
+    const summaryAsk = summary === undefined ? '' : clip(summary, ASK_CHARS)
+    const name = named(workflowName ?? summary, classifyCall({ tool }, scripts).label)
+    const runId = text(out['runId'])
+
+    return {
+      id,
+      name,
+      detail: summaryAsk === '' || summaryAsk === name ? '' : summaryAsk,
+      ...(runId === undefined ? {} : { runId }),
+    }
+  }
+
+  return undefined
+}
+
+function named(value: unknown, fallback: string): string {
+  const raw = text(value)
+  if (raw === undefined) return fallback
+  const cut = clip(raw)
+
+  return cut === '' ? fallback : cut
+}
+
+/** The task a `TaskStop` ends, by `task_id` or the older `shell_id`. */
+export function jobStopped(tool: string, input: Readonly<Record<string, unknown>>): string | undefined {
+  if (tool !== 'TaskStop') return undefined
+
+  return text(input['task_id']) ?? text(input['shell_id'])
+}
+
+/** A notification status that means the task is over. */
+export function isJobOver(status: string | undefined): boolean {
+  return status !== undefined && DONE_STATUS.has(status)
+}
+
+/** A notification's first line, cut to an update. */
+export function noteOf(body: string): string {
+  return clip(body.split(/\r?\n/, 1)[0] ?? '', UPDATE_CHARS)
+}
+
+/** A workflow agent's start, as the job's latest update: `step N` and its short description. */
+export function stepUpdate(description: string | undefined, agentIndex: number | undefined): string {
+  const step = typeof agentIndex === 'number' && Number.isInteger(agentIndex) && agentIndex >= 0 ? `step ${agentIndex}` : ''
+  const what = description === undefined ? '' : description.trim()
+  const joined = step === '' ? what : what === '' ? step : `${step} · ${what}`
+
+  return clip(joined, UPDATE_CHARS)
+}
+
+/** The one question put to Haiku. The shape is in the words as well as the schema. */
+export function estimatePrompt(name: string, detail: string): string {
+  const fact = detail.trim() === '' ? '' : `\nFact: ${detail.trim()}`
+
+  return [
+    'How long is this background work likely to have left, from now?',
+    'Reply with JSON only: {"minutes": <number or null>, "rationale": "<one sentence>"}.',
+    'minutes is the time remaining in minutes, or null when you cannot tell.',
+    'rationale is one sentence, at most 120 characters, with no command and no secret.',
+    `Work: ${name}${fact}`,
+  ].join('\n')
+}
+
+/** Haiku's reply, or `none` when it is not a usable time left. */
+export function readEstimate(body: string): EstimateRead {
+  const start = body.indexOf('{')
+  const end = body.lastIndexOf('}')
+  if (start < 0 || end <= start) return 'none'
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body.slice(start, end + 1))
+  } catch {
+    return 'none'
+  }
+  const record = recordOf(parsed)
+  if (record === undefined) return 'none'
+  const minutes = record['minutes']
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < 0) return 'none'
+  const rationale = record['rationale']
+
+  return { minutes, rationale: typeof rationale === 'string' ? clip(rationale, RATIONALE_CHARS) : '' }
 }

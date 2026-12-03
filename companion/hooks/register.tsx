@@ -3,15 +3,21 @@
 // bubble of Claude's own thinking, and badges for the language and the database in use.
 //
 // What it reads: the main session's thinking text and tool inputs, in memory, to pick the scene.
-// What it keeps: the activity sentence, the badge names and, while a turn runs, the last lines
-// of thinking, in the session's own state. A subagent's thinking and tool inputs are never read.
-// It reads and writes no file, uses no store, calls no model and no network.
+// A background command, monitor or workflow is remembered by the description Claude wrote for it.
+// What it keeps: the activity sentence, the badge names, the running jobs and, while a turn runs,
+// the last lines of thinking, in the session's own state. A subagent's thinking and tool inputs
+// are never read. It reads and writes no file and uses no store.
+//
+// Once, when a background job starts and the `estimate` option is `on`, it asks Haiku how many
+// minutes are left. The question is the job's name and a short command or summary. The command
+// is not kept once the question has been sent. No other model is asked, and nothing else is sent.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer, ToolCallResult } from 'claude-code'
 
-import type { Database, Now } from '../types'
+import type { Database, Job, JobEstimate, Now } from '../types'
 import {
+  AGE_MS,
   AGENT_STALE_MS,
   HOLD_MS,
   PERSON_TOOLS,
@@ -21,13 +27,20 @@ import {
   classifyCall,
   classifyPartial,
   endOf,
+  estimatePrompt,
+  isJobOver,
   isSameShown,
   isUrgent,
+  jobStarted,
+  jobStopped,
   nextChange,
+  noteOf,
   partialField,
+  readEstimate,
+  stepUpdate,
 } from './activity'
-import type { Facts, Shown, Work } from './activity'
-import { FACE_TEXT, HEAD, bandLabel, bubbleOf, headSvg, legendOf, paneLayout, sceneAlt, sceneCells, sceneSvg } from './draw'
+import type { Facts, JobStart, Shown, Work } from './activity'
+import { FACE_TEXT, HEAD, bandLabel, bubbleOf, headSvg, jobBlocks, jobExtra, jobSentence, legendOf, paneLayout, sceneAlt, sceneCells, sceneSvg } from './draw'
 
 export const PANE = 'companion'
 export const PANE_TITLE = 'Companion'
@@ -47,6 +60,18 @@ const now = atom({ plugin: 'companion', key: 'now' } as const, IDLE, { shape: 'n
 const thought = atom({ plugin: 'companion', key: 'thought' } as const, '')
 const beat = atom({ plugin: 'companion', key: 'beat' } as const, 0)
 const isHushed = atom({ plugin: 'companion', key: 'isHushed' } as const, false)
+const jobsState = atom({ plugin: 'companion', key: 'jobs' } as const, [] as Job[], { shape: 'jobs-1' })
+
+/** The reply Haiku is held to. The prompt asks for the same shape in words, in case the schema is dropped. */
+const ESTIMATE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    minutes: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+    rationale: { type: 'string' },
+  },
+  required: ['minutes', 'rationale'],
+}
 
 /** The field of a tool's input that says what the call is about: the companion waits for it before it shows the call. */
 const TELLING_FIELD: Readonly<Record<string, string>> = {
@@ -71,9 +96,23 @@ const UNWRITTEN = '\u0000'
  * What the session is doing, in memory: a reload starts it over, and the next event refills it.
  * Only the main loop's work is here; of a subagent, only that it runs.
  */
+/** A job in memory. `detail` is the fact for the one question, dropped once that question is sent. `runId` finds a workflow's later agents. Neither is written to the state. */
+type LiveJob = {
+  id: string
+  name: string
+  update: string
+  since: number
+  stopAt?: number
+  estimate: JobEstimate
+  detail?: string
+  runId?: string
+}
+
 type Memory = {
   /** The `thoughts` option: false keeps the thinking out of the state altogether. */
   readonly isShowingThoughts: boolean
+  /** The `estimate` option: false never asks how long a job has left. */
+  readonly isEstimating: boolean
   busy: boolean
   phase: Facts['phase']
   call: { work: Work; at: number } | undefined
@@ -113,11 +152,18 @@ type Memory = {
   wakeAt: number | undefined
   isRefreshing: boolean
   isAgain: boolean
+  /** Background work still running, oldest first. A reload starts this empty and does not ask again. */
+  jobs: LiveJob[]
+  /** The jobs last written, so an unchanged list is not written again. */
+  jobsJson: string
+  /** When the row and the pane next look at a running job's age. */
+  jobsPoke: number
 }
 
-function newMemory(isShowingThoughts: boolean): Memory {
+function newMemory(isShowingThoughts: boolean, isEstimating: boolean): Memory {
   return {
     isShowingThoughts,
+    isEstimating,
     busy: false,
     phase: undefined,
     call: undefined,
@@ -144,6 +190,9 @@ function newMemory(isShowingThoughts: boolean): Memory {
     wakeAt: undefined,
     isRefreshing: false,
     isAgain: false,
+    jobs: [],
+    jobsJson: '',
+    jobsPoke: Number.POSITIVE_INFINITY,
   }
 }
 
@@ -151,6 +200,7 @@ function factsAt(m: Memory, at: number): Facts {
   for (const [id, seen] of m.agents) if (at - seen > AGENT_STALE_MS) m.agents.delete(id)
   let oldest: Ask | undefined
   for (const ask of m.pending.values()) if (oldest === undefined || ask.since < oldest.since) oldest = ask
+  const sentence = jobSentence(m.jobs.map(viewOf), at)
 
   return {
     busy: m.busy,
@@ -162,6 +212,7 @@ function factsAt(m: Memory, at: number): Facts {
     ...(oldest === undefined ? {} : { waiting: { since: oldest.since, label: oldest.label } }),
     ...(m.doneAt === undefined ? {} : { doneAt: m.doneAt }),
     ...(m.oopsAt === undefined ? {} : { oopsAt: m.oopsAt }),
+    ...(sentence === undefined ? {} : { job: sentence }),
   }
 }
 
@@ -225,6 +276,14 @@ async function pass($: EngineInterface, m: Memory): Promise<void> {
       await update($, beat, () => seconds)
     }
     sooner(m.since + (seconds + 1) * 1000)
+  }
+  // Ages and the time left move while a job runs, on the same one timer.
+  if (m.jobs.length > 0) {
+    if (at >= m.jobsPoke) {
+      m.jobsPoke = at + AGE_MS
+      await writeJobs($, m, true)
+    }
+    sooner(m.jobsPoke)
   }
   if (wake !== undefined) arm($, m, wake, at)
 }
@@ -314,11 +373,99 @@ function prepare(m: Memory, block: Block, isPreparing: boolean): Work | undefine
   return work
 }
 
+function viewOf(job: LiveJob): Job {
+  return {
+    id: job.id,
+    name: job.name,
+    update: job.update,
+    since: job.since,
+    estimate: job.estimate,
+    ...(job.stopAt === undefined ? {} : { stopAt: job.stopAt }),
+  }
+}
+
+/** Writes the jobs when they changed. A forced write redraws the row and the pane even when the list is the same. */
+async function writeJobs($: EngineInterface, m: Memory, force = false): Promise<void> {
+  const json = JSON.stringify(m.jobs.map(viewOf))
+  if (!force && json === m.jobsJson) return
+  m.jobsJson = json
+  await update($, jobsState, () => m.jobs.map(viewOf))
+}
+
+function clearJobs(m: Memory): void {
+  m.jobs = []
+  m.jobsPoke = Number.POSITIVE_INFINITY
+}
+
+function pokeJobs(m: Memory, at: number): void {
+  if (m.jobs.length === 0) m.jobsPoke = Number.POSITIVE_INFINITY
+  else if (!Number.isFinite(m.jobsPoke)) m.jobsPoke = at + AGE_MS
+}
+
+function rememberJob(m: Memory, started: JobStart, at: number): void {
+  const job: LiveJob = {
+    id: started.id,
+    name: started.name,
+    update: '',
+    since: at,
+    estimate: m.isEstimating ? { status: 'asking' } : { status: 'none' },
+    ...(started.stopInMs === undefined ? {} : { stopAt: at + started.stopInMs }),
+    ...(started.runId === undefined ? {} : { runId: started.runId }),
+    ...(m.isEstimating && started.detail !== '' ? { detail: started.detail } : {}),
+  }
+  m.jobs = [...m.jobs.filter(one => one.id !== job.id), job]
+  pokeJobs(m, at)
+}
+
+function forgetJob(m: Memory, id: string, at: number): boolean {
+  if (!m.jobs.some(job => job.id === id)) return false
+  m.jobs = m.jobs.filter(job => job.id !== id)
+  pokeJobs(m, at)
+
+  return true
+}
+
+/**
+ * Asks Haiku once how long this job has left. It does not hold up the tool call that started the
+ * job: the caller does not await it. A failure leaves `no estimate`, and no larger model is asked.
+ */
+async function askEstimate($: EngineInterface, m: Memory, id: string): Promise<void> {
+  const job = m.jobs.find(one => one.id === id)
+  if (job === undefined || job.estimate.status !== 'asking') return
+  const since = job.since
+  const prompt = estimatePrompt(job.name, job.detail ?? '')
+  job.detail = undefined
+  let read: ReturnType<typeof readEstimate> = 'none'
+  try {
+    const reply = await $.model.complete({
+      model: 'haiku',
+      effort: 'low',
+      maxTokens: 200,
+      timeoutMs: 8000,
+      schema: ESTIMATE_SCHEMA,
+      prompt,
+    })
+    if (reply.isAnswered) read = readEstimate(reply.text)
+  } catch {
+    read = 'none'
+  }
+  const current = m.jobs.find(one => one.id === id)
+  if (current === undefined || current.since !== since || current.estimate.status !== 'asking') return
+  const at = await $.clock.now().catch(() => current.since)
+  current.estimate = read === 'none' ? { status: 'none' } : { status: 'guess', minutes: read.minutes, rationale: read.rationale, at }
+  await writeJobs($, m).catch(() => {})
+  await settle($, m)
+}
+
 export const register: Register = (on, options) => {
   // Any value but `show` hides the thinking: a mistyped option must not put it on a shared screen.
   // (The manifest gives this option no list of values for that reason: the engine reads a value
   // outside a list as the default, which here is `show`.)
-  const m = newMemory(String(options['thoughts'] ?? 'show').trim().toLowerCase() === 'show')
+  // `estimate` is the same: only `on` asks. Any other value, a mistype included, sends nothing.
+  const m = newMemory(
+    String(options['thoughts'] ?? 'show').trim().toLowerCase() === 'show',
+    String(options['estimate'] ?? 'on').trim().toLowerCase() === 'on',
+  )
   const isOpeningAtStart = (options['openAtStart'] ?? 'on') === 'on'
 
   on('session.start', async ($, e, next) => {
@@ -339,9 +486,11 @@ export const register: Register = (on, options) => {
     m.calls.clear()
     m.agents.clear()
     rest(m)
+    clearJobs(m)
     m.shown = undefined
     m.flushed = UNWRITTEN
     m.hushed = await read($, isHushed).catch(() => false)
+    await writeJobs($, m)
     await settle($, m)
     if (isOpeningAtStart && e.isInteractive) void openPane($)
 
@@ -355,6 +504,8 @@ export const register: Register = (on, options) => {
     m.pending.clear()
     m.agents.clear()
     rest(m)
+    clearJobs(m)
+    await writeJobs($, m)
     await settle($, m)
     stopTimer(m)
 
@@ -521,6 +672,21 @@ export const register: Register = (on, options) => {
         // A refused call comes back here too: only a call that ran leaves a result to think about.
         const hasRun = id === undefined || m.calls.get(id)?.hasRun === true
         if (work?.isResult === true && hasRun && out !== undefined && out.deny === undefined) m.hasResult = true
+        const input = e as unknown as Readonly<Record<string, unknown>>
+        const when = await $.clock.now()
+        const stopped = jobStopped(e.tool, input)
+        let jobsChanged = false
+        if (stopped !== undefined) jobsChanged = forgetJob(m, stopped, when)
+        if (out !== undefined && out.deny === undefined) {
+          const started = jobStarted(e.tool, input, out.result, m.scripts)
+          if (started !== undefined) {
+            rememberJob(m, started, when)
+            jobsChanged = true
+            // The question goes out beside the result, and the result does not wait for it.
+            if (m.isEstimating) void askEstimate($, m, started.id)
+          }
+        }
+        if (jobsChanged) await writeJobs($, m)
       }
       close(m, id)
       await settle($, m)
@@ -553,6 +719,26 @@ export const register: Register = (on, options) => {
     return verdict
   }).catch(($, e, next) => next(e))
 
+  // A workflow agent names the step it is. The spawn itself is not changed.
+  on('agent.spawn', async ($, e, next) => {
+    try {
+      const runId = e.workflow?.runId
+      if (runId !== undefined) {
+        const job = m.jobs.find(one => one.runId === runId)
+        const update = stepUpdate(e.description, e.workflow?.agentIndex)
+        if (job !== undefined && update !== '' && update !== job.update) {
+          job.update = update
+          await writeJobs($, m)
+          await settle($, m)
+        }
+      }
+    } catch {
+      // The spawn goes on unseen.
+    }
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   // A call that was allowed is about to run: whoever was asked has answered, so the waiting ends
   // here and not when the tool is done. A question to the person is its own run, and stays open.
   on('tool.run', async ($, e, next) => {
@@ -564,11 +750,45 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // A background task's notification is its latest update, or its end. The row itself is not changed.
+  // A render may not write state, so the note is kept in memory and published once the draw has returned.
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    try {
+      const task = e.props.origin.kind === 'task-notification' ? e.props.task : undefined
+      const id = task?.id
+      const job = id === undefined ? undefined : m.jobs.find(one => one.id === id)
+      if (job !== undefined && id !== undefined) {
+        let changed = false
+        if (isJobOver(task?.status)) changed = forgetJob(m, id, 0)
+        else {
+          const note = noteOf(e.props.text)
+          if (note !== '' && note !== job.update) {
+            job.update = note
+            changed = true
+          }
+        }
+        // Publish on the one timer, once this draw has returned: a render may not write state.
+        if (changed) {
+          m.jobsPoke = 0
+          arm($, m, 1, 0)
+        }
+      }
+    } catch {
+      // The row goes on unseen.
+    }
+
+    return next(e)
+  })
+
   // The row above the prompt: a face, one sentence, and the button that opens the pane.
+  // While the main session is busy and a job runs, a second line names the job.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const below = await next(e)
     if (e.props.hasSurvey) return below
     const what = await read($, now)
+    const jobs = await read($, jobsState)
+    const at = jobs.length === 0 ? 0 : await $.clock.now()
+    const extra = jobExtra(jobs, at, what.label)
     const { Box, Text, Button } = $.ui.resolve(e)
     const isWaiting = what.activity === 'waiting'
     let face
@@ -589,6 +809,11 @@ export const register: Register = (on, options) => {
           </Text>
           <Button key="companion" label="Companion" onPress={() => void openPane($)} />
         </Box>
+        {extra === undefined ? null : (
+          <Text key="companion-jobs" dimColor wrap="truncate-end">
+            {bandLabel(extra, e.props.bodyColumns)}
+          </Text>
+        )}
       </Box>
     )
   })
@@ -599,6 +824,9 @@ export const register: Register = (on, options) => {
     const what = await read($, now)
     const text = await read($, thought)
     const hushed = await read($, isHushed)
+    const jobs = await read($, jobsState)
+    const at = jobs.length === 0 ? 0 : await $.clock.now()
+    const listed = jobBlocks(jobs, at)
     // The seconds are read only while they count: a tick then redraws the pane, and only then.
     const seconds = what.isThinking && text === '' ? await read($, beat) : 0
     const layout = paneLayout(e.props.bodyColumns)
@@ -645,6 +873,24 @@ export const register: Register = (on, options) => {
             </Text>
           )}
         </Box>
+        {listed.blocks.length === 0 ? null : (
+          <Box key="jobs" flexDirection="column" rowGap={1}>
+            {listed.blocks.map(block => (
+              <Box key={`job-${block.id}`} flexDirection="column">
+                {block.lines.map((line, i) => (
+                  <Text key={`job-${block.id}-${i}`} bold={i === 0} dimColor={i > 0} wrap="wrap">
+                    {line}
+                  </Text>
+                ))}
+              </Box>
+            ))}
+            {listed.more === 0 ? null : (
+              <Text key="jobs-more" dimColor wrap="wrap">
+                {`and ${listed.more} more`}
+              </Text>
+            )}
+          </Box>
+        )}
         {m.isShowingThoughts ? (
           <Button key="thoughts" label={hushed ? 'Show thoughts' : 'Hide thoughts'} onPress={() => hush($, m, !hushed)} />
         ) : (

@@ -8,6 +8,9 @@ import {
   STICKY_MS,
   TAIL_CHARS,
   WAIT_DELAY_MS,
+  ASK_CHARS,
+  RATIONALE_CHARS,
+  UPDATE_CHARS,
   activityFor,
   appendThought,
   badgesOf,
@@ -17,16 +20,24 @@ import {
   classifyPartial,
   clip,
   columnsOf,
+  commandForAsk,
   commandsOf,
   databaseInCode,
   endOf,
+  estimatePrompt,
+  isJobOver,
   isSameShown,
   isUrgent,
+  jobStarted,
+  jobStopped,
   languageOfPath,
   looksLikeSql,
   nextChange,
+  noteOf,
   partialField,
   programOf,
+  readEstimate,
+  stepUpdate,
 } from './activity'
 import type { Facts, Work } from './activity'
 
@@ -563,5 +574,104 @@ describe('the thought bubble', () => {
   test('a bubble with no room shows nothing', () => {
     expect(bubbleLines('some thinking', 3, 5)).toEqual([])
     expect(bubbleLines('some thinking', 20, 0)).toEqual([])
+  })
+})
+
+describe('a background job', () => {
+  const scripts = new Map<string, Database>()
+
+  test('a command left running starts one, named by its description', () => {
+    const started = jobStarted(
+      'Bash',
+      { command: 'TOKEN=sk-SECRET dbt build --select weekly', description: 'Build the weekly sales pipeline', timeout: 30 * 60_000 },
+      { backgroundTaskId: 'bg1', stdout: 'PLANTED-STDOUT-SECRET' },
+      scripts,
+    )
+    expect(started).toEqual({
+      id: 'bg1',
+      name: 'Build the weekly sales pipeline',
+      detail: 'dbt build --select weekly',
+      stopInMs: 30 * 60_000,
+    })
+    expect(started?.detail.includes('sk-SECRET')).toBe(false)
+    expect(JSON.stringify(started).includes('PLANTED-STDOUT-SECRET')).toBe(false)
+  })
+
+  test('with no description the name is the short label, and a finished command is not a job', () => {
+    expect(jobStarted('Bash', { command: 'python3 build.py' }, { backgroundTaskId: 'bg1' })?.name).toBe('Running Python: build.py')
+    expect(jobStarted('PowerShell', { command: 'python build.py' }, { backgroundTaskId: 'bg2' })?.name).toBe('Running Python: build.py')
+    expect(jobStarted('Bash', { command: 'python3 build.py', description: 'Build it' }, { backgroundTaskId: 'bg1', backgroundEndsWithFinalResponse: true })).toBeUndefined()
+    expect(jobStarted('Bash', { command: 'python3 build.py', description: 'Build it' }, { stdout: 'done' })).toBeUndefined()
+    expect(jobStarted('Bash', { command: 'python3 build.py' }, 'done')).toBeUndefined()
+  })
+
+  test('a monitor and a workflow start one, and a foreground workflow does not', () => {
+    expect(jobStarted('Monitor', { description: 'Watch the load', command: 'dbt build', timeout_ms: 1000 }, { taskId: 'm1', timeoutMs: 5000 })).toEqual({
+      id: 'm1',
+      name: 'Watch the load',
+      detail: 'dbt build',
+      stopInMs: 5000,
+    })
+    expect(jobStarted('Monitor', { command: 'dbt build' }, { taskId: 'm2', persistent: true, timeoutMs: 5000 })?.stopInMs).toBeUndefined()
+    expect(jobStarted('Monitor', {}, { taskId: 'm3' })?.name).toBe('Checking a background command')
+    const flow = jobStarted('Workflow', {}, { status: 'async_launched', taskId: 'w1', workflowName: 'weekly sales', summary: 'Build the weekly sales pipeline', runId: 'run-1' })
+    expect(flow).toEqual({ id: 'w1', name: 'weekly sales', detail: 'Build the weekly sales pipeline', runId: 'run-1' })
+    expect(jobStarted('Workflow', {}, { status: 'remote_launched', taskId: 'w2', summary: 'Nightly load' })?.name).toBe('Nightly load')
+    expect(jobStarted('Workflow', {}, { status: 'error', taskId: 'w3', workflowName: 'weekly sales' })).toBeUndefined()
+  })
+
+  test('a leading assignment is left out of the question, and the command is cut', () => {
+    expect(commandForAsk('TOKEN=sk-SECRET PASSWORD="a b" dbt build')).toBe('dbt build')
+    expect(commandForAsk("A='x y' B=2 python3 build.py")).toBe('python3 build.py')
+    expect(commandForAsk('TOKEN=only-a-secret')).toBe('')
+    expect(commandForAsk(`${'x'.repeat(ASK_CHARS + 20)}`).length).toBe(ASK_CHARS)
+    expect(commandForAsk(`${'x'.repeat(ASK_CHARS + 20)}`).endsWith('…')).toBe(true)
+  })
+
+  test('what ends a job, and what an update says', () => {
+    expect(jobStopped('TaskStop', { task_id: 'bg1' })).toBe('bg1')
+    expect(jobStopped('TaskStop', { shell_id: 'sh1' })).toBe('sh1')
+    expect(jobStopped('Bash', { task_id: 'bg1' })).toBeUndefined()
+    expect(isJobOver('completed')).toBe(true)
+    expect(isJobOver('failed')).toBe(true)
+    expect(isJobOver('killed')).toBe(true)
+    expect(isJobOver('running')).toBe(false)
+    expect(isJobOver(undefined)).toBe(false)
+    expect(noteOf('Loaded 3 of 12 tables\nPLANTED-STDOUT-SECRET')).toBe('Loaded 3 of 12 tables')
+    expect(noteOf(`${'n'.repeat(UPDATE_CHARS + 10)}\nmore`).length).toBe(UPDATE_CHARS)
+    expect(stepUpdate('Load the region totals', 2)).toBe('step 2 · Load the region totals')
+    expect(stepUpdate(undefined, 0)).toBe('step 0')
+    expect(stepUpdate('Just the agent', undefined)).toBe('Just the agent')
+  })
+
+  test('the question names the work, and the reply is a time left or none', () => {
+    const prompt = estimatePrompt('Build the weekly sales pipeline', 'dbt build --select weekly')
+    expect(prompt.includes('Build the weekly sales pipeline')).toBe(true)
+    expect(prompt.includes('dbt build --select weekly')).toBe(true)
+    expect(prompt.includes('{"minutes"')).toBe(true)
+    expect(readEstimate('{"minutes":25,"rationale":"A weekly load of this size is usually about half an hour."}')).toEqual({
+      minutes: 25,
+      rationale: 'A weekly load of this size is usually about half an hour.',
+    })
+    expect(readEstimate('Sure. {"minutes": null, "rationale": "no idea"}')).toBe('none')
+    expect(readEstimate('{"minutes": -1, "rationale": "done"}')).toBe('none')
+    expect(readEstimate('{"minutes": "25", "rationale": "soon"}')).toBe('none')
+    expect(readEstimate('not json')).toBe('none')
+    const long = readEstimate(`{"minutes": 5, "rationale": "${'r'.repeat(RATIONALE_CHARS + 10)}"}`)
+    expect(long).not.toBe('none')
+    if (long !== 'none') expect(long.rationale.length).toBe(RATIONALE_CHARS)
+  })
+
+  test('an idle session with a job shows that job, and a helper still comes first', () => {
+    const at = 1_000
+    expect(activityFor({ ...IDLE, job: 'Build the weekly sales pipeline · about 25m left' }, at)).toEqual({
+      activity: 'running',
+      label: 'Build the weekly sales pipeline · about 25m left',
+      badges: [],
+      isThinking: false,
+    })
+    expect(activityFor({ ...IDLE, helpers: 1, job: 'Build the weekly sales pipeline · about 25m left' }, at).label).toBe('1 helper still working')
+    expect(activityFor({ ...IDLE, doneAt: at, job: 'Build the weekly sales pipeline · about 25m left' }, at).label).toBe('Done')
+    expect(activityFor(IDLE, at).label).toBe('Ready when you are')
   })
 })
