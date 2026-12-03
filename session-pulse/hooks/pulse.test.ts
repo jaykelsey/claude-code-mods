@@ -230,6 +230,13 @@ const complete = (reason: 'answer' | 'aborted' | 'error', turnId = 't1', agentId
 const summary = (goal: string | null, now: string | null) => JSON.stringify({ goal, now })
 /** The lines a session's file carries. */
 const lines = (file: LiveFile | undefined) => ({ goal: file?.goal, now: file?.now, last: file?.last, ask: file?.ask })
+/** The keys of the boxes the pane draws under and beside rows, in order. */
+async function paneKeys($: Engine, surface: 'terminal' | 'desktop' = 'terminal'): Promise<string[]> {
+  const ui = await $.ui.mount({ plugin: 'session-pulse', surface, component: 'Pane', requestId: 'pulse', props: PANE })
+  const keys = (await ui.findAll({ type: 'Box' })).map(box => box.props.key).filter((key): key is string => typeof key === 'string')
+  await ui.unmount()
+  return keys
+}
 const step = (turnId: string, agentId?: string) => ({ turnId, index: 0, model: 'claude-sonnet-5-5', messageCount: 1, ...(agentId === undefined ? {} : { agentId }) })
 const end = (reason: 'prompt_input_exit' | 'clear' | 'resume' | 'other', sessionId: string) => ({ reason, sessionId, resume: { id: sessionId } }) as never
 const pulse = (args: string) => ({ command: 'pulse', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } }) as never
@@ -1084,6 +1091,36 @@ describe('what each session is for', () => {
     expect(lines(live(world, 's3'))).toEqual({})
   })
 
+  for (const surface of SURFACES) {
+    test(`on ${surface}: the goal and the step, the question or the last result under a row; one line for an idle one`, async ($, on) => {
+      const world = engine(on, $)
+      peer(world, { id: 'p1', state: 'working', words: 'Running Edit', title: 'Docs site', goal: 'Rewrite the install guide', now: 'Editing quickstart.md', last: 'Outline done' })
+      peer(world, { id: 'p2', state: 'needs', words: 'Answer a question', title: 'Billing API', goal: 'Move invoice export to the queue', now: 'Picking a library', ask: 'Which queue library?', since: world.clock.now() - 360_000 })
+      peer(world, { id: 'p3', state: 'ready', words: 'Ready', title: 'Data pipeline', goal: 'Find why the nightly load doubles rows', now: 'Join fixed', last: 'Fixed the join in load.py, tests pass' })
+      peer(world, { id: 'p4', state: 'idle', words: 'Idle', title: 'Old notes', goal: 'Tidy the notes', last: 'Done' })
+      peer(world, { id: 'p5', state: 'working', words: 'Thinking', title: 'No lines yet' })
+      await $.session.start(begin)
+      await $.turn.start({ text: FIRST, turnId: 't1' })
+      await world.clock.advance(1000)
+      expect(await paneKeys($, surface)).toEqual([
+        'row-s1', 'goal-s1', 'now-s1',
+        'row-p2', 'goal-p2', 'asks-p2',
+        'row-p1', 'goal-p1', 'now-p1',
+        'row-p5',
+        'row-p3', 'goal-p3', 'last-p3',
+        'row-p4',
+      ])
+      const ui = await $.ui.mount({ plugin: 'session-pulse', surface, component: 'Pane', requestId: 'pulse', props: PANE })
+      expect((await ui.find({ type: 'Box', key: 'goal-p2' }))?.text).toBe('GoalMove invoice export to the queue')
+      expect((await ui.find({ type: 'Box', key: 'asks-p2' }))?.text).toBe('AsksWhich queue library?')
+      expect((await ui.find({ type: 'Box', key: 'now-p1' }))?.text).toBe('NowEditing quickstart.md')
+      expect((await ui.find({ type: 'Box', key: 'last-p3' }))?.text).toBe('LastFixed the join in load.py, tests pass')
+      expect((await ui.find({ type: 'Box', key: 'goal-s1' }))?.text).toBe('GoalMove the invoice export to the new queue.')
+      // The row itself is still one line.
+      expect((await ui.find({ type: 'Box', key: 'row-p1' }))?.text).not.toContain('Rewrite')
+      await ui.unmount()
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------

@@ -56,6 +56,7 @@ import {
   applySummary,
   beginTurn,
   buildDigest,
+  detailsOf,
   endTurn,
   goalOf,
   linesOf,
@@ -565,7 +566,7 @@ export const register: Register = (on, options) => {
     await guard(() =>
       $.command.register({
         name: 'pulse',
-        description: 'Open the board of sessions (needs you, working, ready). /pulse next, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
+        description: 'Open the board of sessions (needs you, working, ready, and what each is for). /pulse next, /pulse goal [<text>|auto], /pulse name <label>, /pulse pin on|off|test',
       }),
     )
     // No turn runs at a start or a reload: a turn still marked as running is left over.
@@ -761,15 +762,28 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
+    // Under a row: what the session is for, and its current step, last result or question.
+    const details = (row: Row) =>
+      detailsOf(row).map(detail => (
+        <Box key={`${detail.label.toLowerCase()}-${row.id}`} gap={1} marginLeft={2}>
+          <Text dimColor>{detail.label}</Text>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text wrap="truncate-end" dimColor={detail.label !== 'Goal' && detail.label !== 'Asks'} color={detail.label === 'Asks' ? 'warning' : undefined}>
+              {detail.text}
+            </Text>
+          </Box>
+        </Box>
+      ))
+
     return (
       <Box flexDirection="column">
         <Box gap={2}>
           <Text bold>Sessions</Text>
           <Text dimColor>{countsLine(shown)}</Text>
         </Box>
-        {shown.self !== null && line(shown.self, 'this session')}
+        {shown.self !== null && [line(shown.self, 'this session'), ...details(shown.self)]}
         {shown.rows.length === 0 && <Text dimColor>No other session on this machine right now.</Text>}
-        {shown.rows.map(row => line(row))}
+        {shown.rows.flatMap(row => [line(row), ...details(row)])}
         {shown.folded !== '' && <Text dimColor>{shown.folded}</Text>}
         <Text dimColor>/pulse next names the session that waited longest · {shown.pin}</Text>
       </Box>
