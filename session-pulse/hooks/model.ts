@@ -1,5 +1,6 @@
 // The pure part of Pulse: this session's state, the status file, the other sessions and the
 // words and order the board shows. Nothing here touches `$`, so every rule is a plain test.
+// What a session is about (its goal, its current step, the summary, the briefing) is in story.ts.
 
 import type { Counts, PulseState, Row, View } from '../types'
 
@@ -27,6 +28,9 @@ export const MAX_ROWS = 8
 /** Longest title and status words kept, in characters. */
 export const TITLE_CHARS = 60
 export const WORDS_CHARS = 40
+/** Longest goal, last result and question kept, and longest current step. */
+export const LINE_CHARS = 160
+export const STEP_CHARS = 100
 
 // ---------------------------------------------------------------------------
 // This session
@@ -35,8 +39,8 @@ export const WORDS_CHARS = 40
 export type Phase = 'thinking' | 'writing' | 'tool' | 'compacting'
 export type NeedKind = 'permission' | 'question' | 'plan' | 'input'
 
-/** Something open that waits on the person. */
-export type Ask = { kind: NeedKind; tool?: string; since: number }
+/** Something open that waits on the person. `text` is the question Claude asks, when it asks one. */
+export type Ask = { kind: NeedKind; tool?: string; since: number; text?: string }
 
 /** This session as its own hooks saw it. `needs` is never stored: it comes from the open asks. */
 export type Self = {
@@ -114,12 +118,12 @@ export function toolLabel(tool: string): string {
   return clean(name, 24)
 }
 
-/** What this session is, at `now`, for its own file and row. */
-export type Status = { state: Exclude<PulseState, 'offline'>; since: number; words: string }
+/** What this session is, at `now`, for its own file and row. `ask` is the question it waits on, when it has words. */
+export type Status = { state: Exclude<PulseState, 'offline'>; since: number; words: string; ask?: string }
 
 export function statusOf(self: Self, asks: Iterable<Ask>, background: number, now: number): Status {
   const ask = shownAsk(asks, now)
-  if (ask !== undefined) return { state: 'needs', since: ask.since, words: askWords(ask) }
+  if (ask !== undefined) return { state: 'needs', since: ask.since, words: askWords(ask), ...(ask.text === undefined ? {} : { ask: ask.text }) }
   const agents = background > 0 ? ` · ${background} agent${background === 1 ? '' : 's'}` : ''
   if (self.state === 'working') return { state: 'working', since: self.turnAt ?? self.since, words: phaseWords(self.phase, self.tool) + agents }
   if (self.state === 'failed') return { state: 'failed', since: self.since, words: `Failed · ${self.detail ?? 'error'}` }
@@ -134,12 +138,29 @@ export function statusOf(self: Self, asks: Iterable<Ask>, background: number, no
 // ---------------------------------------------------------------------------
 
 /**
+ * What a session is about, in at most four short lines: its goal (the person's own, a summary's,
+ * or the lead sentence of the first request), its current step, the first line of its last answer,
+ * and the question it waits on. Each is one line, cleaned and cut short.
+ */
+export type Lines = { goal?: string; now?: string; last?: string; ask?: string }
+
+/** The lines as a file may carry them: only those with words, each cleaned and cut to its length. */
+export function cleanLines(lines: { goal?: unknown; now?: unknown; last?: unknown; ask?: unknown } | undefined): Lines {
+  const goal = clean(lines?.goal, LINE_CHARS)
+  const now = clean(lines?.now, STEP_CHARS)
+  const last = clean(lines?.last, LINE_CHARS)
+  const ask = clean(lines?.ask, LINE_CHARS)
+  return { ...(goal === '' ? {} : { goal }), ...(now === '' ? {} : { now }), ...(last === '' ? {} : { last }), ...(ask === '' ? {} : { ask }) }
+}
+
+/**
  * One session's file, as a reader takes it: the session id, the project folder's name, the name
  * shown (`title`: the app's session title, which the app makes from the conversation, or a
- * `/pulse name`), the state, its status words (a tool's name among them) and times. The session's
- * own copy also carries `label`, its `/pulse name`. No prompt, thinking or answer is written.
+ * `/pulse name`), the state, its status words (a tool's name among them), times, and the lines
+ * that say what it is about. The session's own copy also carries `label`, its `/pulse name`, and
+ * `goalBy: "you"` beside a goal set with `/pulse goal`. No whole prompt, thinking or answer is written.
  */
-export type LiveFile = {
+export type LiveFile = Lines & {
   v: 1
   id: string
   beat: number
@@ -176,7 +197,7 @@ export function clean(text: unknown, max: number): string {
   return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`
 }
 
-export function fileOf(input: { id: string; now: number; every: number; project: string; title?: string; status: Status }): LiveFile {
+export function fileOf(input: { id: string; now: number; every: number; project: string; title?: string; status: Status; lines?: Lines }): LiveFile {
   const title = clean(input.title, TITLE_CHARS)
   return {
     v: 1,
@@ -188,6 +209,7 @@ export function fileOf(input: { id: string; now: number; every: number; project:
     state: input.status.state,
     since: input.status.since,
     words: clean(input.status.words, WORDS_CHARS),
+    ...cleanLines({ ...input.lines, ask: input.status.ask }),
   }
 }
 
@@ -226,6 +248,7 @@ export function parseFile(text: string, now: number): LiveFile | undefined {
     state,
     since: Math.min(one.since, beat),
     words: clean(one.words, WORDS_CHARS),
+    ...cleanLines(one),
     ...(one.closed === true ? { closed: true as const } : {}),
   }
 }
@@ -293,10 +316,12 @@ export function isOffline(file: LiveFile, now: number): boolean {
 /** Another session's row at `now`. A `ready` past READY_MS reads idle, as it would in its own row. */
 export function peerRow(file: LiveFile, now: number): Row {
   const title = file.title ?? file.project
-  if (isOffline(file, now)) return { id: file.id, title, state: 'offline', words: 'Offline', time: timeWords('offline', file.beat, now), isSelf: false }
+  const { ask, ...lines } = cleanLines(file)
+  if (isOffline(file, now)) return { id: file.id, title, state: 'offline', words: 'Offline', time: timeWords('offline', file.beat, now), isSelf: false, ...lines }
   const isStale = file.state === 'ready' && now - file.since >= READY_MS
   const state: PulseState = isStale ? 'idle' : file.state
-  return { id: file.id, title, state, words: isStale ? 'Idle' : file.words, time: timeWords(state, file.since, now), isSelf: false }
+  // A question belongs to the wait it was asked in: it is not shown once the session moved on.
+  return { id: file.id, title, state, words: isStale ? 'Idle' : file.words, time: timeWords(state, file.since, now), isSelf: false, ...lines, ...(state === 'needs' && ask !== undefined ? { ask } : {}) }
 }
 
 export function emptyCounts(): Counts {

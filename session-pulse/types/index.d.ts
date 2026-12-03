@@ -12,6 +12,14 @@ export type Row = {
   /** The time column: `waited 6m`, `2m`, `3m ago`. Moves in whole minutes, so a row redraws at most once a minute. */
   time: string
   isSelf: boolean
+  /** What the session is for: the person's own goal, a summary's, or the lead sentence of the first request. */
+  goal?: string
+  /** The current step. */
+  now?: string
+  /** The first line of the last answer. */
+  last?: string
+  /** The question the session waits on, while it waits. */
+  ask?: string
 }
 
 /** How many sessions are in each state. */
