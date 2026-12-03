@@ -79,9 +79,11 @@ python3 session-pulse/bin/pulse-watch.py --web
 
 ![The board in a browser window](docs/window-web.png)
 
-This opens the board as a page in your browser, at `http://127.0.0.1:8765/`, and keeps it current every 2 seconds. Each session is a tile: its avatar (the companion's full head, with the face of its state), its name, status and time, its goal and current step or question, and under those what Claude most recently said in it. The page follows your light or dark setting, and the tab's title says who waits. Ctrl+C in the terminal stops it; the page then says the program has stopped.
+This opens the board as a page in your browser, at `http://127.0.0.1:8765/`, and keeps it current every 2 seconds. Each session is a tile: its avatar (the companion's full head, with the face of its state), a nickname, its name, status and time, its goal and current step or question, and under those what Claude most recently said in it. The page follows your light or dark setting, and the tab's title says who waits. Ctrl+C in the terminal stops it; the page then says the program has stopped.
 
 **Claude, most recently.** The program reads the end of each session's transcript (`~/.claude/projects/<project>/<session id>.jsonl`, the last 256 KB) and shows the last text Claude wrote on the main thread: up to 700 characters or 12 lines, never a tool call, a tool's output, a helper agent's words or your own. It replaces the one-line "Last" on the tile. A session with no transcript on this computer keeps its lines as they were. `--no-transcripts` turns this off, and the program then reads the status files only.
+
+**Nicknames.** Every tile has a short name of its own, such as "Misty Moth" or "Plum Pika": two words picked from the session id, so a session keeps its nickname for as long as it lives, and no two tiles on the board share one. It is something quick to call a session by; the session's own name stays under it. Only the browser board shows nicknames.
 
 **Editing a tile.** These are yours and stay on the board; no session reads them, and a session's own title and goal do not change.
 

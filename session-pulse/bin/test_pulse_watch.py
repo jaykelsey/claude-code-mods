@@ -153,7 +153,17 @@ class Web(unittest.TestCase):
         self.assertEqual([row["title"] for row in board["rows"]], ["Billing API", "Docs site", "Data pipeline", "Old notes", "Mobile app"])
         self.assertEqual(board["rows"][0], dict(board["rows"][0], id="p2", state="needs", glyph="▲", words="Answer a question", time="waited 6m",
                                                 details=[["Goal", "Move invoice export to the queue"], ["Asks", "Which queue library?"]],
-                                                recent="", note="", isPinned=False, name="", goal=""))
+                                                recent="", note="", isPinned=False, name="", goal="", nick=pw.nick_of("p2")))
+        # A nickname is two short words, the same for a session every time, and its first word goes with the avatar's hoodie.
+        self.assertEqual(pw.nick_of("0199f2c4-7b1e-7c3a-9d2f-000000000001"), pw.nick_of("0199f2c4-7b1e-7c3a-9d2f-000000000001"))
+        self.assertEqual(pw.nick_of("0199f2c4-7b1e-7c3a-9d2f-000000000001").split()[0], pw.NICK_FIRST[6])
+        self.assertEqual(len({pw.nick_of("session-%d" % at) for at in range(5000)}), len(pw.NICK_FIRST) * len(pw.NICK_SECOND))
+        # Two sessions on one board never share a name: the later id moves on to the next animal, with its hoodie's word kept.
+        self.assertEqual(pw.nick_of("p5"), pw.nick_of("demo-docs"))
+        both = pw.nicks_of(["p5", "demo-docs"])
+        self.assertEqual((both["demo-docs"], both["p5"]), (pw.nick_of("demo-docs"), pw.nick_of("p5", 1)))
+        self.assertEqual(len(set(pw.nicks_of("session-%d" % at for at in range(30)).values())), 30)
+        self.assertEqual(len(set(pw.NICK_FIRST)), len(pw.HOODIE))
         self.assertEqual((board["hidden"], board["hasOrder"], board["canEdit"]), ([], False, False))
         self.assertEqual((board["title"], board["counts"], board["needs"], board["clock"]), ("▲ 1 needs you · Sessions", "▲ 1 needs you · ◐ 1 working · ✓ 1 ready", 1, "12:00:00"))
         self.assertEqual(board["rows"][3]["details"], [])

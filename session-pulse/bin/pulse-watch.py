@@ -240,6 +240,32 @@ def look_of(session_id):
     return "%d.%d.%d.%d" % (hair, hoodie, cups, skin), colors
 
 
+# A nickname for each session, for the browser's tiles: two short words picked from the session id,
+# so a session keeps its name. The first word goes with the hoodie its avatar wears, in HOODIE's order.
+NICK_FIRST = ("Ember", "Azure", "Mossy", "Plum", "Honey", "Rosy", "Minty", "Misty")
+NICK_SECOND = ("Otter", "Fox", "Wren", "Panda", "Koala", "Lynx", "Finch", "Badger", "Moth", "Newt", "Heron", "Gecko", "Bison", "Robin", "Yak", "Puffin",
+               "Lemur", "Crab", "Owl", "Hare", "Seal", "Stoat", "Pika", "Ibis", "Mole", "Shrew", "Tapir", "Quail", "Dingo", "Bee", "Kiwi", "Squid")
+
+
+def nick_of(session_id, step=0):
+    """The session's nickname: its hoodie's word, then an animal picked by other bits of the id's hash (step moves on to the next animal)."""
+    value = hash_of(session_id) if session_id else 0
+    return "%s %s" % (NICK_FIRST[value % len(NICK_FIRST)], NICK_SECOND[((value >> 3) + step) % len(NICK_SECOND)])
+
+
+def nicks_of(session_ids):
+    """A nickname for each session on the board, no two alike: where two would share one, the later id takes the next free animal."""
+    nicks, taken = {}, set()
+    for session_id in sorted(set(session_ids)):
+        for step in range(len(NICK_SECOND)):
+            nick = nick_of(session_id, step)
+            if nick not in taken:
+                break
+        taken.add(nick)
+        nicks[session_id] = nick
+    return nicks
+
+
 def rgb_of(color):
     return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
 
@@ -677,6 +703,7 @@ def board_data(files, now, clock="", edits=None, recent=None):
 
     rows = []
     hidden = []
+    nicks = nicks_of(row["id"] for row in ordered)
     counts = {state: 0 for state in ORDER}
     for row in ordered:
         mine = tiles.get(row["id"], {})
@@ -696,7 +723,7 @@ def board_data(files, now, clock="", edits=None, recent=None):
             details = [detail for detail in details if detail[0] != "Last"]
         rows.append({
             "id": row["id"], "title": name or row["title"], "state": row["state"], "glyph": GLYPH[row["state"]], "words": row["words"], "time": row["time"],
-            "details": details, "avatar": head_svg(row["id"], row["state"]), "recent": text,
+            "details": details, "avatar": head_svg(row["id"], row["state"]), "nick": nicks[row["id"]], "recent": text,
             "note": mine.get("note", ""), "isPinned": mine.get("pinned") is True,
             # For the editor: what the person set, and what the session says without it.
             "name": name, "goal": goal, "ownTitle": row["title"], "ownGoal": row["goal"],
@@ -737,6 +764,7 @@ h1 { font-size: 18px; margin: 0; }
 .who { min-width: 0; flex: 1; }
 .top { display: flex; gap: 6px; align-items: baseline; }
 .name { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status { color: var(--dim); overflow-wrap: anywhere; }
 .glyph { flex: none; width: 1.1em; text-align: center; color: var(--dim); }
 .pin { flex: none; font-size: 12px; color: var(--dim); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; }
@@ -828,9 +856,9 @@ function tile(row, canEdit) {
   face.src = 'data:image/svg+xml,' + encodeURIComponent(row.avatar);
   const who = el('div', 'who');
   const top = el('div', 'top');
-  top.append(el('span', 'glyph', row.glyph), el('span', 'name', row.title));
+  top.append(el('span', 'glyph', row.glyph), el('span', 'name', row.nick));
   if (row.isPinned) top.append(el('span', 'pin', 'Pinned'));
-  who.append(top, el('div', 'status', row.words + ' ' + row.time));
+  who.append(top, el('div', 'title', row.title), el('div', 'status', row.words + ' ' + row.time));
   head.append(face, who);
   if (canEdit) {
     const grip = el('button', 'grip', '⠿');
