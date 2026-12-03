@@ -193,6 +193,11 @@ export function engine($: Engine, on: On): World {
 
     return h(Text, null, 'ENGINE BAND') as RenderElement
   })
+  on('ui.render', { component: 'UserMessage' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return h(Text, null, 'ROW') as RenderElement
+  })
 
   return world
 }

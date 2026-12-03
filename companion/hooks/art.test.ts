@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import type { Activity, Badge } from '../types'
+import type { Activity, Badge, Job } from '../types'
 import { BADGE_NAME } from './activity'
 import {
   ART,
@@ -8,10 +8,16 @@ import {
   HEAD,
   PICTURE_COLUMNS,
   SVG_SCALE,
+  ageOf,
   bubbleOf,
   databaseOf,
   headSvg,
+  jobBlocks,
+  jobExtra,
+  jobLines,
+  jobSentence,
   languageOf,
+  leftOf,
   legendOf,
   paintScene,
   paneLayout,
@@ -271,5 +277,61 @@ describe('the pane layout', () => {
   test('the legend names the badges', () => {
     expect(legendOf(['python', 'snowflake'])).toBe('Python · Snowflake')
     expect(legendOf([])).toBe('')
+  })
+})
+
+describe('a job on screen', () => {
+  const at = 1_000_000
+  const job = (over: Partial<Job> = {}): Job => ({
+    id: 'bg1',
+    name: 'Build the weekly sales pipeline',
+    update: '',
+    since: at,
+    estimate: { status: 'guess', minutes: 25, rationale: 'A weekly load of this size is usually about half an hour.', at },
+    ...over,
+  })
+
+  test('the age, the time left and the kill deadline', () => {
+    expect(ageOf(at, at + 14_000)).toBe('14s')
+    expect(ageOf(at, at + 2 * 60_000)).toBe('2m')
+    expect(ageOf(at, at + 60 * 60_000)).toBe('1h')
+    expect(ageOf(at, at + 65 * 60_000)).toBe('1h 5m')
+    expect(leftOf(job(), at)).toBe('about 25m left')
+    expect(leftOf(job(), at + 10 * 60_000)).toBe('about 15m left')
+    expect(leftOf(job(), at + 25 * 60_000)).toBe('past the estimate')
+    expect(leftOf(job({ estimate: { status: 'asking' } }), at)).toBe('estimating…')
+    expect(leftOf(job({ estimate: { status: 'none' } }), at)).toBe('no estimate')
+    const running = job({ stopAt: at + 30 * 60_000 })
+    expect(jobLines(running, at)).toEqual([
+      'Build the weekly sales pipeline',
+      'running 0s',
+      'about 25m left',
+      'A weekly load of this size is usually about half an hour.',
+      'stops by 30m',
+    ])
+    expect(jobLines({ ...running, update: 'Loaded 3 of 12 tables' }, at + 14 * 60_000)).toEqual([
+      'Build the weekly sales pipeline',
+      'Loaded 3 of 12 tables',
+      'running 14m',
+      'about 11m left',
+      'A weekly load of this size is usually about half an hour.',
+      'stops by 16m',
+    ])
+  })
+
+  test('the row names one job, and says how many when there are more', () => {
+    const one = job()
+    const two = job({ id: 'bg2', name: 'nightly load' })
+    expect(jobSentence([one], at)).toBe('Build the weekly sales pipeline · about 25m left')
+    expect(jobSentence([one, two], at)).toBe('2 running · Build the weekly sales pipeline, nightly load')
+    expect(jobExtra([one], at, 'Thinking')).toBe('Build the weekly sales pipeline · about 25m left')
+    expect(jobExtra([one], at, jobSentence([one], at) ?? '')).toBeUndefined()
+    expect(jobExtra([one, two], at, 'Thinking')).toBe('2 still running')
+    expect(jobBlocks([one, two], at).more).toBe(0)
+    const many = Array.from({ length: 9 }, (_, i) => job({ id: `j${i}`, name: `Job ${i + 1}` }))
+    const listed = jobBlocks(many, at)
+    expect(listed.blocks).toHaveLength(8)
+    expect(listed.blocks[0]?.lines[0]).toBe('Job 1')
+    expect(listed.more).toBe(1)
   })
 })

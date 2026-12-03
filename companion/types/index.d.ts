@@ -25,6 +25,25 @@ export type Database = 'snowflake' | 'bigquery' | 'database'
 /** A small icon beside the character. */
 export type Badge = Language | Database
 
+/** How long a background job has left, as Haiku answered it once, or that no answer came. */
+export type JobEstimate =
+  | { readonly status: 'asking' }
+  | { readonly status: 'none' }
+  | { readonly status: 'guess'; readonly minutes: number; readonly rationale: string; readonly at: number }
+
+/** One background command, monitor or workflow that is still running. */
+export type Job = {
+  readonly id: string
+  readonly name: string
+  /** The latest fact the engine sent. Empty when none has arrived. */
+  readonly update: string
+  /** When it started, in clock milliseconds. */
+  readonly since: number
+  /** When the engine will kill it, if the call said. */
+  readonly stopAt?: number
+  readonly estimate: JobEstimate
+}
+
 /** What the row above the prompt and the pane draw. */
 export type Now = {
   activity: Activity
@@ -48,6 +67,8 @@ declare module 'claude-code' {
       beat: number
       /** The pane's Hide thoughts button, for this session. */
       isHushed: boolean
+      /** Background jobs still running. A reload replaces it with an empty list and does not ask again. */
+      jobs: Shaped<Job[]>
     }
   }
 }
