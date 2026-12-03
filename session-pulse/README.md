@@ -62,10 +62,10 @@ The board can run in a terminal window of its own, with no Claude Code session b
 Open a new terminal window and run the command `/pulse window` shows. It is the program in the mod's folder:
 
 ```
-node <the mod's folder>/bin/pulse-watch.mjs
+python3 <the mod's folder>/bin/pulse-watch.py
 ```
 
-From a clone of this repository that is `node session-pulse/bin/pulse-watch.mjs`. It needs Node 18 or later and nothing else.
+From a clone of this repository that is `python3 session-pulse/bin/pulse-watch.py`. It needs Python 3.8 or later and nothing else: no Node, no packages. On Windows use `py` in place of `python3`.
 
 - It lists every session with a status file, in the board's order, with the same words and the same avatars. What does not fit the window's height is counted on one line.
 - It reads the status files every 2 seconds. It writes no file, makes no network request and no model call.
@@ -73,10 +73,12 @@ From a clone of this repository that is `node session-pulse/bin/pulse-watch.mjs`
 - `--bell` rings the terminal bell when another session starts to wait on you. `--once` prints the board once and exits. `--no-color` (or `NO_COLOR`) draws plain text with no avatars. `--dir <folder>` reads another folder. `q` or Ctrl+C quits.
 - It has no "this session" row and no `/pulse brief`: those belong to a session.
 
-A mod cannot open a system window itself, so `/pulse window` only shows the command; it starts nothing. `bin/pulse-watch.ts` is the source and `bin/pulse-watch.mjs` the same program bundled for Node:
+A mod cannot open a system window itself, so `/pulse window` only shows the command; it starts nothing.
+
+The program is one Python file that repeats the board's rules (the order, the words, the avatars and their colours) from the mod's TypeScript. A change to what the board shows belongs in both. Its tests pin the same values as the mod's:
 
 ```
-bun build session-pulse/bin/pulse-watch.ts --target=node --outfile session-pulse/bin/pulse-watch.mjs
+python3 session-pulse/bin/test_pulse_watch.py
 ```
 
 ## Where the goal comes from
@@ -123,7 +125,7 @@ The requests the digest is built from stay in memory only.
 | A digest of this session: what you typed in your last 8 requests (each cut to 240 characters), how each ended, the first line of each answer, and the goal so far. No tool input, no file contents, no full answers, nothing of other sessions. | Haiku, through this session's own Anthropic client. | About 3 seconds after each answer, while `summaries` is `on`. |
 | The other sessions' status lines (name, project folder, state, times, status words, goal, current step, last result, question). | Claude, in this session, as one prompt. | Only when you run `/pulse brief`. |
 
-There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.mjs`) is a separate program you start yourself; it only reads the status files. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
+There is no other call out: no network request, no process, no telemetry. The standalone window (`bin/pulse-watch.py`) is a separate program you start yourself; it only reads the status files. `plugin validate` lists every call the module makes, and the egress tests in `hooks/pulse.test.ts` hold it to these two.
 
 ## Limits
 

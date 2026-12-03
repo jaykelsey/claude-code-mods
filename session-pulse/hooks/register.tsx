@@ -571,7 +571,7 @@ export function labelOf(text: string): string | undefined {
 
 /** The command that starts the standalone board, for a mod installed at `root`. */
 export function windowCommand(root: string): string {
-  return `node "${root.replace(/\/+$/, '')}/bin/pulse-watch.mjs"`
+  return `python3 "${root.replace(/\/+$/, '')}/bin/pulse-watch.py"`
 }
 
 function countsLine(view: View): string {
