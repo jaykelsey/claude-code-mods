@@ -9,8 +9,8 @@ import { DONE_MS, HOLD_MS, STICKY_MS, SUBJECT_CHARS, TAIL_CHARS, WAIT_DELAY_MS }
 import { SURFACES, answer, callTool, endTurn, engine, labelOf, mountPane, paneTexts, startSession, startTurn, step, thinking, toolInput, toolStart, written } from './testkit'
 import type { World } from './testkit'
 
-/** The engine calls the mod makes: the clock, its own command, its own state, and opening its pane. */
-const ALLOWED = new Set(['clock.now', 'clock.after', 'command.register', 'state.get', 'state.set', 'ui.open'])
+/** The engine calls the mod makes: the clock, its own command, its own state, opening its pane, and one completion. */
+const ALLOWED = new Set(['clock.now', 'clock.after', 'command.register', 'state.get', 'state.set', 'ui.open', 'model.complete'])
 
 /** Every call a mod can make on the engine, as Claude Code 2.1.334 lists them. */
 const CALLS = [
@@ -141,8 +141,16 @@ describe('what leaves the session', () => {
           return e
         }) as never)
       }
+      const estimates: string[] = []
+      on('model.complete' as never, ((_$: unknown, e: { model?: string }) => {
+        estimates.push(e.model ?? '')
+
+        return { value: { isAnswered: false, reason: 'empty-reply', usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+      }) as never)
       await busySession($, world)
       expect(made).toEqual([])
+      // A session with no background job asks nothing.
+      expect(estimates).toEqual([])
       // And the session did happen: the mod saw it and showed it.
       const labels = world.writes.filter(write => write.key === 'now').map(write => (write.value as { value: { label: string } }).value.label)
       expect(labels.includes('Writing Python for Snowflake: load.py')).toBe(true)
@@ -155,15 +163,15 @@ describe('what leaves the session', () => {
   test('the allowlist is the list of calls the hooks make, no longer', () => {
     // `plugin validate` prints the same list from the code; this keeps the test's copy honest.
     expect([...ALLOWED].every(op => (CALLS as readonly string[]).includes(op))).toBe(true)
-    expect(ALLOWED.size).toBe(6)
+    expect(ALLOWED.size).toBe(7)
   })
 })
 
 describe('what is kept', () => {
-  test('four values in the session state: the activity, the thinking, the seconds, and the hide switch', { timeoutMs: 30_000 }, async ($, on) => {
+  test('five values in the session state: the activity, the thinking, the seconds, the hide switch, and the jobs', { timeoutMs: 30_000 }, async ($, on) => {
     const world = engine($, on)
     await busySession($, world)
-    expect([...new Set(world.writes.map(write => write.key))].sort()).toEqual(['beat', 'isHushed', 'now', 'thought'])
+    expect([...new Set(world.writes.map(write => write.key))].sort()).toEqual(['beat', 'isHushed', 'jobs', 'now', 'thought'])
     for (const write of world.writes) {
       if (write.key === 'now') {
         const { shape, value } = write.value as { shape: string; value: Record<string, unknown> }
@@ -176,6 +184,10 @@ describe('what is kept', () => {
         expect(String(write.value).length <= TAIL_CHARS).toBe(true)
       } else if (write.key === 'beat') {
         expect(Number.isInteger(write.value)).toBe(true)
+      } else if (write.key === 'jobs') {
+        const { shape, value } = write.value as { shape: string; value: unknown }
+        expect(shape).toBe('jobs-1')
+        expect(Array.isArray(value)).toBe(true)
       } else {
         expect(typeof write.value).toBe('boolean')
       }

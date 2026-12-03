@@ -1,7 +1,7 @@
 {
   "name": "companion",
-  "version": "0.1.0",
-  "description": "A pixel companion that shows what Claude is doing right now, in plain words: thinking (with a thought bubble of Claude's own thinking), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A one-line row above the prompt and a /companion pane, on the terminal, the desktop app and VS Code, with or without subagents. Reads the session's thinking text and tool inputs in memory to pick the scene, and keeps only the activity sentence, the badge names and the last few lines of thinking in the session's state while a turn runs. Reads and writes no file, uses no store, calls no model and sends nothing out.",
+  "version": "0.2.0",
+  "description": "A pixel companion that shows what Claude is doing right now, in plain words: thinking (with a thought bubble of Claude's own thinking), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A background command, monitor or workflow stays on screen with its latest update and a time left. A one-line row above the prompt and a /companion pane, on the terminal, the desktop app and VS Code, with or without subagents. Reads the session's thinking text and tool inputs in memory to pick the scene, and keeps the activity sentence, the badge names, the running jobs and the last few lines of thinking in the session's state. Reads and writes no file and uses no store. Asks Haiku once per background job how long it has left, and sends nothing else out.",
   "author": {
     "name": "jaykelsey"
   },
@@ -12,6 +12,12 @@
       "title": "Thought bubble",
       "description": "show (default): the bubble shows the last lines of Claude's thinking as it streams. hide: the bubble only says that Claude is thinking, and for how long; use it when you share your screen. Any value other than show hides the thinking, so a mistyped value never puts it on screen.",
       "default": "show"
+    },
+    "estimate": {
+      "type": "string",
+      "title": "Time left on a background job",
+      "description": "on (default): when a background command, monitor or workflow starts, ask Haiku once how many minutes it has left. The question is the job's name and a short command or summary. Any other value does not ask, so a mistyped value never sends one.",
+      "default": "on"
     },
     "openAtStart": {
       "type": "string",
