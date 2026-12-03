@@ -1,8 +1,8 @@
 // What the companion draws, from what it shows: the face in the row above the prompt, and the
 // pane's picture as a pixel canvas, as SVG (desktop, VS Code) and as terminal cells. Pure code: no `$`.
 
-import type { Activity, Badge, Database, Language, Now } from '../types'
-import { BADGE_NAME, bubbleLines } from './activity'
+import type { Activity, Badge, Database, Job, Language, Now } from '../types'
+import { BADGE_NAME, MAX_JOBS, bubbleLines } from './activity'
 import { createCanvas, drawSprite, fillRect, setPixel, svgPaths, toCells } from './pixels'
 import type { Canvas, RasterFrame } from './pixels'
 import { ARMS, BODY, DATABASE_AT, DATABASE_GLYPH, EYES, FONT, GLYPH, LANGUAGE_TILE, MONITOR, MOUTH, PALETTE, PERSON, POSES, ROOM, SCREEN } from './sprites'
@@ -266,4 +266,88 @@ export function bubbleOf(
 /** The badges in words: what the letters and glyphs on the monitor stand for. */
 export function legendOf(badges: readonly Badge[]): string {
   return badges.map(badge => BADGE_NAME[badge]).join(' · ')
+}
+
+// ---------- background jobs ----------
+
+const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
+
+/** How long a job has been running: `14s`, `2m`, `1h`, `1h 5m`. */
+export function ageOf(since: number, now: number): string {
+  const ms = Math.max(0, now - since)
+  if (ms < MINUTE_MS) return `${Math.floor(ms / 1000)}s`
+  if (ms < HOUR_MS) return `${Math.floor(ms / MINUTE_MS)}m`
+  const hours = Math.floor(ms / HOUR_MS)
+  const minutes = Math.floor((ms % HOUR_MS) / MINUTE_MS)
+
+  return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`
+}
+
+/** The time left: Haiku's guess counting down, or that none was given. */
+export function leftOf(job: Pick<Job, 'estimate'>, now: number): string {
+  const estimate = job.estimate
+  if (estimate.status === 'asking') return 'estimating…'
+  if (estimate.status === 'none') return 'no estimate'
+  const left = estimate.minutes - (now - estimate.at) / MINUTE_MS
+  if (left <= 0) return 'past the estimate'
+
+  return `about ${Math.ceil(left)}m left`
+}
+
+/** When the engine will kill the job, which is not the guess. */
+export function stopsOf(stopAt: number, now: number): string {
+  const left = stopAt - now
+  if (left <= 0) return 'stops now'
+  if (left < MINUTE_MS) return `stops by ${Math.max(1, Math.ceil(left / 1000))}s`
+  if (left < HOUR_MS) return `stops by ${Math.ceil(left / MINUTE_MS)}m`
+  const hours = Math.floor(left / HOUR_MS)
+  const minutes = Math.ceil((left % HOUR_MS) / MINUTE_MS)
+  if (minutes >= 60) return `stops by ${hours + 1}h`
+
+  return minutes === 0 ? `stops by ${hours}h` : `stops by ${hours}h ${minutes}m`
+}
+
+/** The row's sentence when the main session is idle and one or more jobs run. */
+export function jobSentence(jobs: readonly Job[], now: number): string | undefined {
+  const first = jobs[0]
+  if (first === undefined) return undefined
+  if (jobs.length === 1) return `${first.name} · ${leftOf(first, now)}`
+
+  return `${jobs.length} running · ${jobs
+    .slice(0, 2)
+    .map(job => job.name)
+    .join(', ')}`
+}
+
+/**
+ * A second line under the row, when the row's own sentence is not already the job.
+ * One job repeats its sentence. Several say how many are still running.
+ */
+export function jobExtra(jobs: readonly Job[], now: number, label: string): string | undefined {
+  const sentence = jobSentence(jobs, now)
+  if (sentence === undefined || sentence === label) return undefined
+
+  return jobs.length === 1 ? sentence : `${jobs.length} still running`
+}
+
+/** One job as the pane shows it: its name, its latest update, its age, the time left, and a kill deadline. */
+export function jobLines(job: Job, now: number): string[] {
+  const lines = [job.name]
+  if (job.update !== '') lines.push(job.update)
+  lines.push(`running ${ageOf(job.since, now)}`, leftOf(job, now))
+  if (job.estimate.status === 'guess' && job.estimate.rationale !== '') lines.push(job.estimate.rationale)
+  if (job.stopAt !== undefined) lines.push(stopsOf(job.stopAt, now))
+
+  return lines
+}
+
+export type JobBlock = { readonly id: string; readonly lines: readonly string[] }
+
+/** The pane's jobs, oldest first, at most MAX_JOBS of them. `more` is how many did not fit. */
+export function jobBlocks(jobs: readonly Job[], now: number): { blocks: JobBlock[]; more: number } {
+  return {
+    blocks: jobs.slice(0, MAX_JOBS).map(job => ({ id: job.id, lines: jobLines(job, now) })),
+    more: Math.max(0, jobs.length - MAX_JOBS),
+  }
 }

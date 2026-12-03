@@ -18,7 +18,7 @@
     {
       "name": "companion",
       "source": "./companion",
-      "description": "A pixel companion that shows what Claude is doing in plain words: thinking (with a thought bubble), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. Sends nothing out."
+      "description": "A pixel companion that shows what Claude is doing in plain words: thinking (with a thought bubble), writing Python, JavaScript or SQL, querying Snowflake or BigQuery, analyzing, waiting on you. A background pipeline stays on screen. Asks Haiku once how long it has left, and sends nothing else out."
     },
     {
       "name": "context-keeper",
